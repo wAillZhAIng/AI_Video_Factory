@@ -30,3 +30,4 @@ config.yml
 config/development.local.json
 *.zip
 frontend/tsconfig.tsbuildinfo
+factory-backup-*/

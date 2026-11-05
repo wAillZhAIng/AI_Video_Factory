@@ -1,99 +1,115 @@
 # AI Video Factory
 
-本地中文视频生产控制台：Next.js + FastAPI + SQLAlchemy / SQLite。源码、数据库迁移、Provider/Adapter、RGB/Alpha 抠像与独立合成工作流保留；业务数据与源码分离。
+中文视频生产控制台：Next.js + FastAPI + SQLAlchemy / SQLite。源码、数据库迁移、Provider/Adapter、RGB/Alpha 抠像与独立合成工作流保留；业务数据与源码分离。
 
-此开发版没有预置生产 Task、Run、Asset、Review、背景或成片。空状态不是故障，也不会回填 Mock 业务数据。历史报告仅为旧环境记录，不代表新环境验收。
+**先区分两件事：控制台启动，不等于真实视频生产环境已经就绪。** 新目录不附带生产 Task、Run、Asset、Review、账号登录、模型或历史成片；不会靠 Mock 数据冒充真实结果。
 
-## 目录
+## Docker 快速启动（Mac / Windows）
+
+前提：已安装并运行 Docker Desktop，Windows 使用 WSL2/Linux containers；可正常下载基础镜像和 npm/pip 依赖。
 
 ```text
-frontend/             页面、组件、API 客户端、测试、package-lock.json
-backend/app/          API、模型、Service、Adapter
-backend/migrations/   显式数据库迁移
-backend/tests/        测试（Mock 仅供测试/显式演示模式）
-comfy_nodes/          Factory 自定义节点源码
-workflows/            Factory RGB/Alpha 与复用合成 API 工作流
-scripts/              初始化、启动、停止、可选跨平台工具
-config/               脱敏模板；*.local.* 为本机私有配置
-storage/models/       本机必要模型（不在源码包内）
-storage/vendor/       本机模型依赖（含指纹所需 Git 元数据）
+git clone https://github.com/willzhang35929924-ui/AI_Video_Factory.git
+cd AI_Video_Factory
+docker compose up -d
 ```
 
-`backend/.venv`、`frontend/node_modules` 为本机依赖，不在源码包内。数据库、媒体、日志、浏览器资料、API Key 与 Git 历史同样不打包。
+如果部署改动尚在验收分支、未合并 `main`，克隆时需加 `--branch docker-cross-platform-20261104`；先确认目录中存在 `compose.yaml`。
 
-## 当前 Mac 启动
+打开 http://localhost:3000/dashboard。首次会构建镜像；用 `docker compose ps` 检查两项服务均 healthy。
 
-```bash
-cd /Users/AI_Video_Factory
-backend/.venv/bin/python scripts/factory_launcher.py check
-backend/.venv/bin/python scripts/factory_launcher.py start
-```
+- 默认空库、integration + dry-run，关闭生产/外部任务恢复。
+- 数据库和素材使用命名卷；不自动挂载宿主机业务库或 Chrome Profile，也不把本机 `.env` 注入容器。
+- 影刀、VidBee、ComfyUI、旧采集/视频引擎及模型 **不在镜像中**。当前默认不是全链路生产部署。
+- 仅绑定本机地址；没有完成公网认证/隔离，不要直接暴露到互联网。
+- 停止用 `docker compose stop`；移除容器用 `docker compose down`。**不要加 `-v`，否则会删除数据卷。**
 
-网页：http://127.0.0.1:3000/dashboard；后端：http://127.0.0.1:8000/docs。
-停止仅本启动器拥有的服务：
+详见 [Mac / Windows Docker 部署教程](docs/docker-deployment.md)：端口冲突、备份升级、数据库保护、RPA/VidBee/ComfyUI 边界、GPU 差异、验收与排障。
 
-```bash
-backend/.venv/bin/python scripts/factory_launcher.py stop
-```
+此配置不承诺“任何机器零 bug”；必须以镜像构建、CI 和对应机器的实际验收结果为准。
 
-启动器不会启动 ComfyUI/浏览器/影刀，不恢复旧队列，不生成图片，不公开发布。现在 `config/launcher.local.json` 指向安全开发发布配置，真实公开发布与 Description 请求均禁用。缺少外部引擎时页面如实显示未就绪，不伪造成功。
+## 原生部署（现有桌面生产环境）
 
-## 新目录 / 新机器
+旧环境正在运行任务时不要在原目录初始化、切换模式或直接重启。以下用于**新目录**；已有依赖与私有配置不要覆盖。
 
-只在尚未建立依赖和私有配置时执行，不能覆盖现有本机配置：
+Mac / Linux：
 
 ```bash
 python3 -m venv backend/.venv
 backend/.venv/bin/python -m pip install -r backend/requirements.txt
 cd frontend
 npm ci
+npm run build -- --webpack
 cd ..
 cp .env.example .env
 cp backend/.env.example backend/.env
 cp config.example.yaml config.yaml
 backend/.venv/bin/python scripts/init_factory.py --confirm-create
+backend/.venv/bin/python scripts/factory_launcher.py check
 backend/.venv/bin/python scripts/factory_launcher.py start
 ```
 
-初始化只建立不存在的新库；已有数据库、残留 WAL、符号链接、越界路径会拒绝。它运行 Alembic，建立默认项目与设置，不导入示例任务。不要调用 Mock reset 清库。
-Windows 使用 `backend/.venv/Scripts/python.exe`；保留 `scripts/windows/` 为跨平台源码，而非本次已删除的迁移数据包。
+Windows 原生方式使用 `backend/.venv/Scripts/python.exe` 和 `scripts/windows/` 中的配置/启动脚本；不是把上述 Unix 命令原样粘贴到 PowerShell。Windows 默认 acceptance，正式切换必须显式确认，且不能与 Mac 同时消费同一生产队列。
 
-## 配置
+原生启动器网页：http://127.0.0.1:3000/dashboard；后端：http://127.0.0.1:8000/docs。
 
-- `.env`：本机服务密钥；不放入 `NEXT_PUBLIC_*`。
-- `backend/.env`：后端模式、旧引擎路径、SQLite 与 storage 位置。路径可按本机修改。
-- `config.yaml`：原有私有发布/Description 配置，已原样保留；不要因历史配置曾允许发布就自动启动发布。
-- `config/development-publishing.local.yaml`：当前开发入口实际消费的安全策略。
-- `config/development.local.json`：已保留的两个真实账号身份映射与 Factory 设置。无历史发布、授权核验、商品绑定或生产资产。账号必须重新核实登录。
-- `config/launcher.local.json`：端口、存储路径及实际发布配置路径。
+停止只由本启动器拥有的服务：
 
-在一个**新库**恢复这份本机配置时使用：
+```text
+backend/.venv/bin/python scripts/factory_launcher.py stop
+```
 
-```bash
+初始化只创建不存在的新库，运行 Alembic 并建立默认项目/设置，不导入示例任务。已有数据库、残留 sidecar、符号链接和越界路径会拒绝；不要调用 Mock reset 清库。
+
+## 外部引擎与私有配置
+
+控制台可独立启动；真实采集、Prompt、RPA、质量分析与视频处理仍通过 Adapter 调用外部引擎，未被此次 Docker 化重写：
+
+- `LEGACY_TIKTOK_AUTO_ROOT / LEGACY_TIKTOK_AUTO_PYTHON`：旧采集引擎与独立 Python 环境、真实 Chrome Profile 和生产规则。
+- `LEGACY_VIDEO_AUTO_ROOT / LEGACY_VIDEO_AUTO_PYTHON`：旧视频/Prompt/RPA 引擎与独立 Python 环境。
+- `QUALITY_PYTHON`：相应质量分析环境。
+- ComfyUI API、Factory 节点、模型、VidBee、影刀与 HubStudio：按功能单独配置、核验登录、权限、路径和费用。
+
+配置文件：
+
+- `.env`：本机服务密钥，不放入 `NEXT_PUBLIC_*` 或镜像。
+- `backend/.env`：模式、旧引擎路径、SQLite 和 storage 位置。
+- `config.yaml`：私有发布/Description 配置，默认不应自动公开发布。
+- `config/launcher.local.json`：本机端口/路径；仅提供模板，不随仓库分发真实配置。
+- 可选 `config/development.local.json`：本机账号/设置映射，必须自行创建、核实并保持不入库。
+
+原生新库可显式导入本机配置；不会恢复账号登录、授权或历史资产：
+
+```text
 backend/.venv/bin/python scripts/init_factory.py --local-config config/development.local.json --confirm-create
 ```
 
-已有库不能再次执行初始化。配置改变后通过受控停止/启动生效。默认 `APP_MODE=integration`；不要用 Mock 结果证明真实生产成功。
+Docker 不自动导入上述私有文件，也不会把宿主机 venv、Windows exe 或 macOS app 变成 Linux 可执行程序。
 
-## 外部引擎边界
+## 目录
 
-Factory 控制台自身可独立启动，但真实采集、Prompt、RPA 与视频处理仍通过已有 Adapter 调用外部引擎，并未复制或重写它们：
-
-- `LEGACY_TIKTOK_AUTO_ROOT / LEGACY_TIKTOK_AUTO_PYTHON`：旧采集引擎、真实 Chrome Profile 与旧生产规则。
-- `LEGACY_VIDEO_AUTO_ROOT / LEGACY_VIDEO_AUTO_PYTHON`：旧视频/Prompt/RPA 引擎。
-- `QUALITY_PYTHON`：已有视频质量分析环境。
-- ComfyUI 本地 API、Factory 节点、必要模型、VidBee、影刀与 HubStudio：按真实功能配置；不在源码 ZIP 内。
-
-旧 `TikTok_Auto`、`video_auto`、Chrome Profile、ComfyUI 原工作流与其资产没有被本次清理修改。需要业务运行时先确认登录、权限、模型和费用，不能把空库启动等同于生产通过。
+```text
+compose.yaml          空库控制台部署
+docker/               镜像和安全启动入口
+frontend/             页面、组件、API、前端测试、依赖锁文件
+backend/app/          API、模型、Service、Adapter
+backend/migrations/   显式数据库迁移
+backend/tests/        测试；Mock 仅供测试/显式演示
+comfy_nodes/          Factory 自定义节点
+workflows/            RGB/Alpha 与独立合成 API 工作流
+scripts/              原生初始化/启动、Docker 只读验收、跨平台工具
+config/               脱敏模板；*.local.* 为私有配置
+docs/                 部署教程
+```
 
 ## 验证
 
 ```bash
 cd backend
-.venv/bin/python -m unittest discover -s tests -v
+PYTHONPATH=.:tests .venv/bin/python -m unittest discover -s tests -v
 .venv/bin/python -m pip check
 cd ../frontend
 npm run check
 ```
 
-本次清理与启动证据保存在 `logs/cleanup-20261012/`，其中删除清单只有路径/大小/哈希，不保留被销毁媒体和旧数据库内容。
+Docker 新空库只读验收：`python3 scripts/docker_smoke.py`（不是生产测试，不会提交任务）。GitHub CI 配置见 `.github/workflows/docker-console.yml`，实际是否通过以 Actions 运行结果为准；Mac/Windows 实机和外部引擎必须另外验收。
