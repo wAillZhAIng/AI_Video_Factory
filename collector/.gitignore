@@ -1,0 +1,39 @@
+# Python
+.venv/
+venv
+.env
+__pycache__/
+*.pyc
+*.pyo
+# Chrome 专用 Profile
+chrome-profile/
+
+# 运行产生的数据
+data/
+logs/
+output/
+downloads/
+
+# 临时文件
+*.tmp
+*.temp
+.DS_Store
+.pipeline.lock
+
+# IDE
+.vscode/
+
+# Python 打包/缓存
+build/
+dist/
+*.egg-info/
+
+# 仅本机使用的配置、关键词和授权记录
+/config.yaml
+/keywords.xlsx
+/*.xlsm
+/*.xls
+/*.xlsx
+/authorized_source_downloader/authorized_sources.csv
+/extensions/
+*.part

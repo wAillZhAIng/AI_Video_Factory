@@ -1,0 +1,2 @@
+# 当前采集代码只用 Python 3.10+ 标准库，不需要安装 Python 包。
+# 外部运行时：Google Chrome、FFmpeg/FFprobe，可选 VidBee。

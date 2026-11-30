@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VideoFusion · 剪映精细抠像队列</title>
+<link rel="stylesheet" href="cutout.css">
+<script src="cutout.js" defer></script>
+</head>
+<body>
+<main>
+<header>
+  <div>
+    <h1>剪映精细抠像队列</h1>
+    <p>已核验的原始视频会显示在下方；任务会依次导入剪映执行智能抠像 · 精细，启动 10 分钟后自动导出、验证 Alpha，并自动接续背景生产。</p>
+    <p id="engine-status" role="status">正在核对剪映执行器…</p>
+  </div>
+</header>
+<section aria-labelledby="sources-title">
+  <h2 id="sources-title">已核验原始视频</h2>
+  <div class="actions">
+    <button id="refresh" type="button">刷新素材</button>
+  </div>
+  <p id="sources-status" role="status"></p>
+  <div id="sources"></div>
+</section>
+<section aria-labelledby="recovery-title">
+  <h2 id="recovery-title">中断恢复与导入修复</h2>
+  <p>仅显示因应用重启而安全停住的剪映导入，或已证实媒体库未出现原片的单次导入修复。每种策略只能执行一次；服务启动不会自动重放。</p>
+  <p id="recovery-status" role="status"></p>
+  <div id="recovery"></div>
+</section>
+</main>
+</body>
+</html>

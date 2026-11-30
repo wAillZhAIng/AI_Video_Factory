@@ -1,99 +1,150 @@
-# AI Video Factory
+# AI Video Factory（Video Automation Studio）
 
-本地中文视频生产控制台：Next.js + FastAPI + SQLAlchemy / SQLite。源码、数据库迁移、Provider/Adapter、RGB/Alpha 抠像与独立合成工作流保留；业务数据与源码分离。
+一套面向短视频电商批量生产的**本机全自动视频工厂工作台**，覆盖：
+**关键词采集 → 原片入库 → 剪映精细抠像（RGB + Alpha）→ 20 组视觉提示词生成 → 影刀/ChatGPT 自动生背景 → 本地 FFmpeg 批量合成 20 条成片 → 质量核验与按日自动归档**。
 
-此开发版没有预置生产 Task、Run、Asset、Review、背景或成片。空状态不是故障，也不会回填 Mock 业务数据。历史报告仅为旧环境记录，不代表新环境验收。
+仓库内只包含**纯净源码、跨平台安装/启动脚本与配置模板**，不含任何本地数据库、运行时缓存、个人账号状态、API 密钥或私有路径。
 
-## 目录
+---
 
-```text
-frontend/             页面、组件、API 客户端、测试、package-lock.json
-backend/app/          API、模型、Service、Adapter
-backend/migrations/   显式数据库迁移
-backend/tests/        测试（Mock 仅供测试/显式演示模式）
-comfy_nodes/          Factory 自定义节点源码
-workflows/            Factory RGB/Alpha 与复用合成 API 工作流
-scripts/              初始化、启动、停止、可选跨平台工具
-config/               脱敏模板；*.local.* 为本机私有配置
-storage/models/       本机必要模型（不在源码包内）
-storage/vendor/       本机模型依赖（含指纹所需 Git 元数据）
+## 目录结构
+
+| 模块 | 职责 |
+| :--- | :--- |
+| `studio.py` | 跨平台统一启动与校验入口（默认端口：工作台 `3100`、后端 `8100`、内置抠像服务 `8865`） |
+| `factory/frontend` | Next.js 工作台界面（素材管理、剪映抠像队列、生产批次、背景与成片追踪） |
+| `factory/backend` | FastAPI 生产调度中心、资产注册、串行队列、允许重复计费不卡死策略、按日自动归档 |
+| `cutout/` | 内置剪映专业版精细抠像队列服务（原生 Swift AX 防卡死、每 2 条自动轮换草稿、Alpha 质量门禁） |
+| `background_engine/` | 视觉模型 20 组场景提示词生成（支持无限次归档重试）与 ChatGPT / 影刀 RPA 队列协议 |
+| `collector/` | 读取关键词/商品图、Chrome CDP 采集 TikTok、按规则筛选并交 VidBee / 授权下载器入库 |
+| `factory/scripts/shadowbot_factory_task.py` | 影刀（ShadowBot）本机循环消费流程统一入口 |
+
+---
+
+## 一、新电脑前置软件准备（不同系统通用清单）
+
+在克隆并运行本程序前，请先在新电脑上准备好以下基础环境与第三方客户端：
+
+### 1. 基础运行时（必装）
+- **Python 3.12+**（安装时 Windows 请勾选 *Add Python to PATH*）
+- **Node.js 22+（含 npm）**
+- **FFmpeg & FFprobe**（加入系统 `PATH`；macOS 可用 `brew install ffmpeg`，Windows 可用 `winget install Gyan.FFmpeg`）
+- **Google Chrome**（用于登录 ChatGPT 固定生图对话，以及可选的 TikTok/达人精灵采集）
+
+### 2. 第三方业务客户端与会员登录
+1. **VidBee**：安装并启动本机 VidBee 客户端，用于原片下载交接（采集阶段使用）。
+2. **影刀 RPA（ShadowBot）**：
+   - 安装并登录本机影刀客户端；
+   - 在影刀「应用管理」中新建一个独立后台循环应用，将代码模块入口指向本仓库的 `factory/scripts/shadowbot_factory_task.py`；
+   - 在 Chrome 中登录你的 **ChatGPT** 账号，并新建/固定一个专门用于生成背景图的对话页面（复制该对话 URL，形如 `https://chatgpt.com/c/xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`）。
+3. **剪映专业版（JianyingPro）**：
+   - 安装并登录具备「智能抠像（精细）」「一键超清」权限的剪映会员账号；
+   - **macOS 权限要求**：在「系统设置 → 隐私与安全性」中，为启动工作台的终端（Terminal / iTerm2）及影刀授予 **辅助功能（Accessibility）** 与 **屏幕录制（Screen Recording）** 权限。
+4. **ComfyUI（可选）**：
+   - 当前默认生产链路使用**剪映专业版精细抠像**（发丝与透明通道质量最高），因此**不强依赖 ComfyUI 即可跑通全链路**；
+   - 如果你在新电脑上安装了 ComfyUI，可保留作后续扩展（如本地换脸、自定义图像/视频工作流）。
+
+> **关于跨平台（macOS vs Windows）的如实说明**
+> - **核心工作台（`3100` 前端 + `8100` 后端）、采集（`collector` + VidBee）、提示词生成、影刀/ChatGPT 背景合成、FFmpeg 批量成片合成与自动归档** 均原生支持 **macOS 与 Windows**；
+> - **剪映全自动 UI 抠像驱动**（`cutout/server/jianying_ui_matting.py`）当前基于 macOS 原生 Swift Accessibility API（`VideoFusion-macOS.app`），因此在 **macOS 上可实现 100% 无人值守剪映精细抠像**；在 **Windows** 上运行工作台时，可先用剪映桌面端导出透明/绿幕人像后通过工作台「素材」页手动导入进入全自动背景合成，或后续将 UI 驱动适配为 Windows UIAutomation。
+
+---
+
+## 二、一键安装依赖与初始化模板
+
+### macOS / Linux
+```sh
+git clone https://github.com/wAillZhAIng/AI_Video_Factory.git
+cd AI_Video_Factory
+chmod +x setup-local.sh start-macos.command
+./setup-local.sh
 ```
 
-`backend/.venv`、`frontend/node_modules` 为本机依赖，不在源码包内。数据库、媒体、日志、浏览器资料、API Key 与 Git 历史同样不打包。
-
-## 当前 Mac 启动
-
-```bash
-cd /Users/AI_Video_Factory
-backend/.venv/bin/python scripts/factory_launcher.py check
-backend/.venv/bin/python scripts/factory_launcher.py start
+### Windows（PowerShell）
+```powershell
+git clone https://github.com/wAillZhAIng/AI_Video_Factory.git
+cd AI_Video_Factory
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+.\setup-local.ps1
 ```
 
-网页：http://127.0.0.1:3000/dashboard；后端：http://127.0.0.1:8000/docs。
-停止仅本启动器拥有的服务：
+安装脚本会自动完成：
+1. 为 `factory/backend`、`collector`、`cutout`、`background_engine` 创建各自独立的 `.venv` 并安装所需 Python 依赖；
+2. 在 `factory/frontend` 执行 `npm ci` 安装前端依赖；
+3. 自动从 `*.example` 复制生成本地私有配置文件（`config.yaml` 与 `.env`，已列入 `.gitignore`，不会误提交）；
+4. 自动写入 `~/.config/videoautomation-studio/root`，让影刀入口 `shadowbot_factory_task.py` 自动定位本机项目根目录。
 
-```bash
-backend/.venv/bin/python scripts/factory_launcher.py stop
+---
+
+## 三、填写本机 API 与客户端配置
+
+安装完成后，只需填写以下 3 处本机私有配置即可开跑：
+
+### 1. 视觉提示词 API & ChatGPT 固定生图对话（`background_engine/`）
+- 编辑 **`background_engine/.env`**：
+  ```dotenv
+  VIDEO_AUTO_PROMPT_API_KEY=填写你的视觉大模型APIKey
+  ```
+- 编辑 **`background_engine/config.yaml`**：
+  - `rpa_app_id`：填写你在影刀中创建的背景队列应用 ID
+  - `rpa_chatgpt_url`：填写你在 Chrome 中已登录的固定 ChatGPT 对话链接（如 `https://chatgpt.com/c/...`）
+  - `rpa_browser_download_dir`：填写 Chrome 默认下载目录（如 `~/Downloads`）
+  - `prompt_api_base_url` / `prompt_api_model`：填写你的 OpenAI 兼容视觉模型接口地址与模型名（如 `qwen3.5-omni-plus`）
+
+### 2. 根目录影刀与归档配置（`.env`）
+- 编辑项目根目录 **`.env`**：
+  ```dotenv
+  STUDIO_SHADOWBOT_APP_ID=填写影刀应用ID
+  STUDIO_SHADOWBOT_APP_NAME=AI Video Factory 背景队列
+  STUDIO_SHADOWBOT_ENTRY_PATH=填写影刀中factory_task.py的本机绝对路径
+  ASSET_VIDEO_ARCHIVE_ROOT=        # 留空默认归档到 ~/video/合成视频/YYYY-MM-DD/
+  ASSET_VIDEO_ARCHIVE_TIMEZONE=America/Los_Angeles
+  ```
+
+### 3. 采集配置（`collector/`，如需自动采集 TikTok）
+- 编辑 **`collector/.env`**：填写 `TIKTOK_AUTO_PRODUCT_VISION_API_KEY`、`TIKTOK_AUTO_SEMANTIC_VISION_API_KEY`；
+- 编辑 **`collector/config.yaml`**：配置关键词数据源、筛选阈值、VidBee 接口与本机 Chrome CDP 调试端口（默认 `9322`）。
+
+### 4. （推荐）开启无上限背景/提示词全自动策略
+新环境首次运行前可执行一次：
+```sh
+# macOS / Linux
+factory/backend/.venv/bin/python factory/backend/scripts/enable_unlimited_background.py --storage-root .runtime/storage
+
+# Windows
+factory\backend\.venv\Scripts\python.exe factory\backend\scripts\enable_unlimited_background.py --storage-root .runtime\storage
+```
+> 注：生产后端 `load_runtime_settings()` 默认已开启 `allow_duplicate_billing=True`（原则是不卡住，允许无上限重复计费重试），且全自动交接模式不设首张成片人工审核卡点。
+
+---
+
+## 四、启动与验收
+
+### 1. 环境自检（不启动业务）
+```sh
+# macOS / Linux
+python3 studio.py check
+
+# Windows
+python studio.py check
 ```
 
-启动器不会启动 ComfyUI/浏览器/影刀，不恢复旧队列，不生成图片，不公开发布。现在 `config/launcher.local.json` 指向安全开发发布配置，真实公开发布与 Description 请求均禁用。缺少外部引擎时页面如实显示未就绪，不伪造成功。
+### 2. 一键启动工作台
+- **macOS**：直接双击 **`start-macos.command`**（或在终端运行 `./start-macos.command`），就绪后自动打开 `http://127.0.0.1:3100/cutout`；
+- **Windows**：直接双击 **`start-windows.bat`**（或在终端运行 `python studio.py start`），就绪后打开 `http://127.0.0.1:3100/cutout`；
+- 保持终端窗口运行，需要停止时按 **`Control + C` / `Ctrl + C`** 即可。
 
-## 新目录 / 新机器
-
-只在尚未建立依赖和私有配置时执行，不能覆盖现有本机配置：
-
-```bash
-python3 -m venv backend/.venv
-backend/.venv/bin/python -m pip install -r backend/requirements.txt
-cd frontend
-npm ci
-cd ..
-cp .env.example .env
-cp backend/.env.example backend/.env
-cp config.example.yaml config.yaml
-backend/.venv/bin/python scripts/init_factory.py --confirm-create
-backend/.venv/bin/python scripts/factory_launcher.py start
+### 3. 运行状态验收
+```sh
+python3 studio.py verify
 ```
+返回 `工作台已处于真实执行模式。` 即表示前后端服务与真实执行链路均已就绪。
 
-初始化只建立不存在的新库；已有数据库、残留 WAL、符号链接、越界路径会拒绝。它运行 Alembic，建立默认项目与设置，不导入示例任务。不要调用 Mock reset 清库。
-Windows 使用 `backend/.venv/Scripts/python.exe`；保留 `scripts/windows/` 为跨平台源码，而非本次已删除的迁移数据包。
+---
 
-## 配置
+## 五、已内置的核心稳定性保障
 
-- `.env`：本机服务密钥；不放入 `NEXT_PUBLIC_*`。
-- `backend/.env`：后端模式、旧引擎路径、SQLite 与 storage 位置。路径可按本机修改。
-- `config.yaml`：原有私有发布/Description 配置，已原样保留；不要因历史配置曾允许发布就自动启动发布。
-- `config/development-publishing.local.yaml`：当前开发入口实际消费的安全策略。
-- `config/development.local.json`：已保留的两个真实账号身份映射与 Factory 设置。无历史发布、授权核验、商品绑定或生产资产。账号必须重新核实登录。
-- `config/launcher.local.json`：端口、存储路径及实际发布配置路径。
-
-在一个**新库**恢复这份本机配置时使用：
-
-```bash
-backend/.venv/bin/python scripts/init_factory.py --local-config config/development.local.json --confirm-create
-```
-
-已有库不能再次执行初始化。配置改变后通过受控停止/启动生效。默认 `APP_MODE=integration`；不要用 Mock 结果证明真实生产成功。
-
-## 外部引擎边界
-
-Factory 控制台自身可独立启动，但真实采集、Prompt、RPA 与视频处理仍通过已有 Adapter 调用外部引擎，并未复制或重写它们：
-
-- `LEGACY_TIKTOK_AUTO_ROOT / LEGACY_TIKTOK_AUTO_PYTHON`：旧采集引擎、真实 Chrome Profile 与旧生产规则。
-- `LEGACY_VIDEO_AUTO_ROOT / LEGACY_VIDEO_AUTO_PYTHON`：旧视频/Prompt/RPA 引擎。
-- `QUALITY_PYTHON`：已有视频质量分析环境。
-- ComfyUI 本地 API、Factory 节点、必要模型、VidBee、影刀与 HubStudio：按真实功能配置；不在源码 ZIP 内。
-
-旧 `TikTok_Auto`、`video_auto`、Chrome Profile、ComfyUI 原工作流与其资产没有被本次清理修改。需要业务运行时先确认登录、权限、模型和费用，不能把空库启动等同于生产通过。
-
-## 验证
-
-```bash
-cd backend
-.venv/bin/python -m unittest discover -s tests -v
-.venv/bin/python -m pip check
-cd ../frontend
-npm run check
-```
-
-本次清理与启动证据保存在 `logs/cleanup-20261012/`，其中删除清单只有路径/大小/哈希，不保留被销毁媒体和旧数据库内容。
+- **全自动不卡死策略（`allow_duplicate_billing=True`）**：视觉提示词超时自动归档 `prompt_request.attempt-XXX.json` 并允许无上限重试，不因 `UNKNOWN_EXTERNAL_REQUEST` 锁死串行队列。
+- **剪映防卡死改造**：用原生 Swift AX（含 `AXUIElementSetMessagingTimeout` + `swiftc -O` 二进制缓存）替代易阻塞的 AppleScript `entire contents` 遍历；每 2 条视频自动轮换新空白草稿；卡死自动探活并干净重启剪映；兼容 VFR 帧率及首尾帧出画场景。
+- **影刀 SQLite 锁库热防崩溃**：影刀消费脚本查询 `factory.sqlite` 时启用 `15s busy_timeout` + 5 次退避重试，避免高并发合成写库时导致影刀进程意外退出。
+- **归档安全**：所有成片自动做完整解码、时间轴与音轨校验，并带 SHA-256 校验副本自动归档至 `~/video/合成视频/YYYY-MM-DD/`。

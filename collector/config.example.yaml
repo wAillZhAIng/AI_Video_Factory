@@ -1,0 +1,101 @@
+# 本地设置：复制为 config.yaml 后填写服务地址。不要提交实际配置、账号或 API 密钥。
+# Keep this file flat so the existing venv needs no extra YAML dependency.
+# Change this URL later if you want the pipeline to read a different Tencent Docs sheet.
+keyword_source: tencent_docs
+# 腾讯文档模式必须填你有权限访问的文档 URL。
+tencent_docs_url: ""
+tencent_docs_cache_path: data/tencent_docs_keywords.xlsx
+tencent_docs_export_timeout_s: 60
+tencent_docs_max_export_bytes: 26214400
+# Used only if keyword_source is changed back to local_xlsx.
+excel_path: keywords.xlsx
+profile_path: chrome-profile
+# 留空时使用本机标准 macOS Chrome 安装路径。
+chrome_executable: ""
+keep_chrome_running: false
+cdp_endpoint: http://127.0.0.1:9322
+search_timeout_ms: 60000
+page_wait_ms: 7000
+# TikTok 搜索使用无限滚动。0 表示不按结果数截断；连续三轮无新增即停止。
+search_max_results: 0
+search_max_scrolls: 60
+search_scroll_wait_ms: 1800
+search_stable_rounds: 3
+request_timeout_s: 30
+# 下载重试、完整性检查和指标门槛均从此处读取。
+download_retries: 2
+download_retry_backoff_s: 1.5
+download_min_file_bytes: 1024
+# VidBee 原画质由下载器和 ffprobe 记录实际尺寸；当前关闭分辨率门槛，不因像素尺寸拒绝。
+download_require_resolution: false
+# 仅在 download_require_resolution=true 时启用以下尺寸门槛；不做伪高清放大。
+download_min_short_side: 1080
+download_min_long_side: 1920
+# 0 表示不额外限制码率；启用 download_require_resolution 时才使用尺寸门槛。
+download_min_video_bitrate: 0
+# 合格候选交给本机 VidBee 下载。VidBee 任务会明确保存到 downloads_dir，而不是使用其它默认目录。
+download_strategy: vidbee_handoff
+# 留空则使用 VidBee 默认的本机 Automation API 描述文件；通常不需要修改。
+vidbee_automation_descriptor_path: ""
+vidbee_automation_timeout_s: 15
+# 请求 VidBee 可获取的最佳视频/音频组合；实际分辨率仍在下载完成后用 ffprobe 验收。
+vidbee_quality_format: bestvideo+bestaudio/best
+vidbee_container_format: auto
+vidbee_max_attempts: 3
+# 下载任务完成前保持脚本运行并回收结果；VidBee 关闭时下一次运行也会从本机任务记录恢复。
+vidbee_wait_for_completion: true
+vidbee_wait_timeout_s: 900
+vidbee_poll_interval_s: 5
+# VidBee 不会给出“已无 TikTok 水印”的可验证证明；开启时未知水印状态只能进入人工复核，绝不伪造 accepted。
+vidbee_require_watermark_review: true
+# 以下授权原始链接模式保留为手动替代方案；只有将 download_strategy 改回 authorized_original_only 时才会使用。
+authorized_originals_enabled: false
+authorized_originals_manifest_path: authorized_source_downloader/authorized_sources.csv
+# 填入授权原始链接允许访问的主机名，多个用英文逗号隔开。例如：media.example.com,cdn.example.com
+authorized_originals_allowed_hosts:
+min_views: 100
+min_like_view_ratio: 0.001
+sample_frames: 9
+min_sample_fps: 0.01
+# 有 photo1-photo5 时，先从 TikTok 落地页截取这些代表画面做产品比对；尚未配置 API 时不会下载该类视频。
+product_preview_frames: 9
+product_preview_wait_ms: 1500
+product_preview_min_file_bytes: 1024
+product_match_min_confidence: 0.85
+# 采集 API 密钥只放在本目录 .env 或 shell 中。
+product_match_api_enabled: true
+# 填你已配置并授权的兼容视觉 API 地址。
+product_match_api_base_url: ""
+product_match_api_model: qwen3.5-plus
+product_match_api_key_env: TIKTOK_AUTO_PRODUCT_VISION_API_KEY
+product_match_api_timeout_s: 60
+# 下载后内容分析使用独立的 TikTok_Auto API 槽位；空地址/模型仍复用上方服务地址和模型。
+semantic_api_enabled: true
+semantic_api_base_url: ""
+semantic_api_model: ""
+semantic_api_key_env: TIKTOK_AUTO_SEMANTIC_VISION_API_KEY
+semantic_api_timeout_s: 120
+semantic_min_confidence: 0.85
+semantic_max_tokens: 2000
+semantic_frame_width: 384
+semantic_guidance: "检查产品是否一致和明显AI痕迹；抠像适用性仅作记录，不参与当前 accepted 判定。"
+# 产品图、语义最终验收和断点恢复的条件。
+reference_product_match_required: pass
+accepted_product_match: pass
+accepted_ai_origin: likely_real
+accepted_cutout_suitability: pass
+# 当前规则仅记录抠像适用性；如需把它作为入选条件，请打开此开关。
+accepted_require_cutout_suitability: false
+manual_review_on_uncertain: true
+resume_on_config_change: true
+resume_retry_reasons: processing_error,analysis_error,metrics_not_found,reference_image_read_error,product_reference_uncertain,download_quality_below_minimum
+# 每次脚本结束后清理可再生缓存；国家归档硬链接和原始下载保留，rejected 的预览/分析缓存仍会清理。
+cleanup_enabled: true
+cleanup_rejected_artifacts: true
+cleanup_partial_files: true
+cleanup_tencent_docs_export: true
+debug_retention_days: 7
+downloads_dir: downloads
+output_dir: output
+data_dir: data
+log_dir: logs
