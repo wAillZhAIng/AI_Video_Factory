@@ -7,13 +7,44 @@ import { Button } from "@/components/ui/button";
 import { EmptyState, PageHeading, Panel, ProgressBar, StatusBadge } from "@/components/factory-ui";
 import { CollectorResult, display } from "@/components/integration-collector";
 import { RunLogDrawer, WorkflowHistory } from "@/components/production-ui";
-import { downloadJson, request, useFactory, useProductionQueue } from "@/lib/api";
+import { API_URL, downloadJson, request, useFactory, useProductionQueue } from "@/lib/api";
 import { useNotice } from "@/components/providers";
 import { integrationStageNames, stageLabels, timeLabel, durationLabel, type Asset, type FactoryState, type StageName, type Task } from "@/lib/types";
 
 const routes:Record<string,string>={collector:"collector",analysis:"collector",download:"assets",prompt:"background",cutout:"cutout",person:"cutout",background:"background",compose:"compose",quality:"review",review:"review",final:"assets",publish:"publish"};
 const assetLabels:Record<string,string>={source:"原始视频",source_candidate:"候选链接",person:"纯人像",background:"背景",compose:"合成",final:"最终视频",exception:"异常资产"};
 type TaskRecord=Pick<FactoryState,"stages"|"assets"|"prompts"|"runs"|"errors"|"audits"|"reviews"|"quality_assessments"> & {task:Task};
+type FaceSwapTaskSummary={
+  task_id:string;
+  selection:{mode:"auto_new"|"library";face_ids:string[];faces:{face_id:string;name?:string;image_url:string}[]};
+  compositions:{asset_id:string;prompt_id?:string|null;face_source?:string|null;face_id?:string|null;face_name?:string|null;swap_coverage_ratio?:number|null;target_face_url?:string|null}[];
+};
+
+function TaskFaceSwapSummary({taskId}:{taskId:string}) {
+  const summary=useQuery({queryKey:["faceswap-task",taskId],queryFn:()=>request<FaceSwapTaskSummary>(`/api/faceswap/tasks/${encodeURIComponent(taskId)}/summary`),retry:false,refetchInterval:15000});
+  const data=summary.data;
+  if(!data)return null;
+  const swappedComps=data.compositions.filter(c=>c.target_face_url || c.face_source);
+  return <Panel
+    title="本机合成换脸（方案 A）"
+    description={data.selection.mode==="library"?`已绑定人脸库 ${data.selection.faces.length} 张人脸`:"默认策略：每条合成视频自动生成全新人脸，不复用人脸库"}
+    action={<StatusBadge status={swappedComps.length?"READY":"PENDING"}/>}
+  >
+    {swappedComps.length===0?(
+      <p className="text-xs text-muted-foreground">尚未生成带换脸记录的合成视频；进入背景合成阶段后将在此展示每条合成对应的目标人脸。</p>
+    ):(
+      <div className="grid gap-3 sm:grid-cols-3 md:grid-cols-5">
+        {swappedComps.map(item=>(
+          <div key={item.asset_id} className="rounded-lg border p-2">
+            {item.target_face_url&&<picture><img src={`${API_URL}${item.target_face_url}`} alt={item.face_name || item.asset_id} className="aspect-square w-full rounded object-cover bg-muted"/></picture>}
+            <p className="mt-2 truncate text-[10px] font-medium">{item.face_name || (item.face_source==="library"?"人脸库指定":"自动生成新人脸")}</p>
+            <p className="text-[10px] text-muted-foreground">{item.face_source==="library"?"人脸库":"自动新人脸"}{item.swap_coverage_ratio!=null?` · ${(item.swap_coverage_ratio*100).toFixed(0)}%`:""}</p>
+          </div>
+        ))}
+      </div>
+    )}
+  </Panel>;
+}
 
 export function IntegrationTaskDetail({task:initialTask,factory}:{task:Task;factory:ReturnType<typeof useFactory>}) {
   const detail=useQuery({queryKey:["task-detail",initialTask.id],queryFn:({signal})=>request<TaskRecord>(`/api/tasks/${encodeURIComponent(initialTask.id)}`,{signal},10000),retry:false,
@@ -104,6 +135,7 @@ export function IntegrationTaskDetail({task:initialTask,factory}:{task:Task;fact
     <div className="mt-7 grid gap-7 xl:grid-cols-[minmax(0,1fr)_320px]"><div className="min-w-0 space-y-7">
       <CollectorResult task={task}/>
       <Panel title="关联资产" description="版本独立保存；已下载文件与候选链接明确区分。">{assets.length?<div className="grid gap-3 sm:grid-cols-2">{assets.map(asset=>{const person=personFor(asset);return <Link key={asset.id} href={`/assets/${asset.id}`} className="min-w-0 rounded-lg border p-4 hover:bg-muted/30"><div className="mb-3 flex flex-wrap justify-between gap-2"><span className="text-xs font-medium">{assetLabels[asset.type] || asset.type}</span><StatusBadge status={asset.status}/></div><p className="break-words text-[11px]">{asset.name}</p><p className="mt-2 text-[10px] text-muted-foreground">{asset.width && asset.height?`${asset.width} × ${asset.height} · ${asset.fps} FPS`:"媒体规格 UNKNOWN"}</p><p className="mt-2 break-words text-[10px] text-muted-foreground">{asset.legacy_reference?.execution_scope==="TECHNICAL_VALIDATION"?"技术验证 · 非生产":historical(asset)?"历史版本":asset.type==="person"?"当前母资产":"当前任务资产"} · 资产 v{display(asset.version || asset.legacy_reference?.version)}{person?` · Person v${display(person.version || person.legacy_reference?.version)} · ${person.id}`:""}</p></Link>;})}</div>:<EmptyState title="暂无媒体资产" description="实际文件核验通过后会登记在这里。"/>}</Panel>
+      <TaskFaceSwapSummary taskId={task.id}/>
       <Panel title="质量与审核" description="只显示此任务真实资产的检测和人工记录。">{!quality.length&&!reviews.length?<p className="text-xs text-muted-foreground">尚无质量检测；未伪造 PASS。</p>:<div className="space-y-3">{quality.map(item=><div key={item.id} className="rounded-lg border p-3"><StatusBadge status={item.status}/><span className="ml-3 text-xs">{item.quality_score ?? "UNKNOWN"}</span><p className="mt-2 break-all text-[10px] text-muted-foreground">{item.asset_id} · Run {item.processing_run_id} · {item.issue_segments.length} 个异常区间</p></div>)}{reviews.map(item=><Link key={item.id} href={`/review?task=${task.id}`} className="block rounded-lg border p-3"><StatusBadge status={item.status}/><p className="mt-2 break-words text-xs">{item.issues.join(" / ") || "等待人工画面确认"}</p><p className="mt-2 break-all text-[10px] text-muted-foreground">{item.id} · {item.asset_id}</p></Link>)}</div>}</Panel>
       <Panel title="操作历史">{audits.length?<ol className="space-y-4">{[...audits].reverse().slice(0,15).map(item=><li key={item.id}><p className="text-xs leading-6">{item.message}</p><p className="mt-1 text-[10px] text-muted-foreground">{timeLabel(item.created_at)} · {item.action}</p></li>)}</ol>:<p className="text-xs text-muted-foreground">尚无操作历史。</p>}</Panel>
     </div><aside className="min-w-0 space-y-6">

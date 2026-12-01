@@ -10,6 +10,7 @@ import copy
 import json
 import math
 import re
+import subprocess
 import threading
 import time
 import uuid
@@ -322,6 +323,7 @@ class MattingQueue:
         "JIAN_YING_AX_UNRESPONSIVE",
         "JIAN_YING_EXPORT_AX_QUERY_FAILED",
         "JIAN_YING_EXPORT_DIALOG_NOT_OPENED",
+        "JIAN_YING_EXPORT_DIALOG_TIMEOUT",
         "JIAN_YING_MATTING_STATE_QUERY_FAILED",
         "JIAN_YING_FINE_OPTION_",
         "JIAN_YING_FINE_MODE_",
@@ -333,6 +335,7 @@ class MattingQueue:
         "JIAN_YING_AX_UNRESPONSIVE",
         "JIAN_YING_EXPORT_AX_QUERY_FAILED",
         "JIAN_YING_EXPORT_DIALOG_NOT_OPENED",
+        "JIAN_YING_EXPORT_DIALOG_TIMEOUT",
         "JIAN_YING_MATTING_STATE_QUERY_FAILED",
         "Command '['osascript'",
         "Command '['swift'",
@@ -1189,7 +1192,13 @@ class MattingQueue:
                     result, message = self._finished_export(entry, review, exported)
                 except Exception as exc:
                     result = None
-                    message = "自动背景交接失败（" + (str(exc) if isinstance(exc, ValueError) else type(exc).__name__)[:160] + "）；已保留结果"
+                    if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
+                        raw_err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, (bytes, bytearray)) else str(exc.stderr)
+                        tail = raw_err.strip().splitlines()[-1] if raw_err.strip() else ""
+                        detail = f"CalledProcessError: {tail}" if tail else type(exc).__name__
+                    else:
+                        detail = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+                    message = "自动背景交接失败（" + detail[:160] + "）；已保留结果"
                 if result is None:
                     result = {**review, "handoff_status": "EXPORT_FAILED"}
                     target_status = "handoff_failed"

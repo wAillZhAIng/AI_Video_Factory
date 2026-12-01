@@ -26,6 +26,17 @@ AUTO_REVIEW_SCHEMA = "videofusion.person-automatic-review.v1"
 AUTOMATIC_POLICY_ID = "jianying-fine-export-v1"
 
 
+def _link_or_copy(source: Path, destination: Path) -> None:
+    """Prefer an APFS/POSIX hardlink on the same filesystem so multi-GB masters are not duplicated."""
+    if not source.is_symlink():
+        try:
+            os.link(source, destination)
+            return
+        except OSError:
+            pass
+    shutil.copy2(source, destination)
+
+
 def sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with Path(path).open("rb") as stream:
@@ -362,8 +373,8 @@ class HandoffStore:
             rgba_name = "person-rgba.mov"
             rgb_name = "person-rgb.mkv"
             alpha_name = "person-alpha.mkv"
-            shutil.copy2(source, temporary / original_name)
-            shutil.copy2(result, temporary / rgba_name)
+            _link_or_copy(source, temporary / original_name)
+            _link_or_copy(result, temporary / rgba_name)
             if sha256(temporary / original_name) != source_hash or sha256(temporary / rgba_name) != job["result_sha256"]:
                 raise ValueError("HANDOFF_INPUT_CHANGED")
             time_base = _video_time_base(temporary / rgba_name, ffmpeg)

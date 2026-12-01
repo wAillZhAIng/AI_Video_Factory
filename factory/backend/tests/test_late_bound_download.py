@@ -306,6 +306,29 @@ class LateBoundDownloadTests(unittest.TestCase):
         self.assertEqual(result['multiple']['count'],2);self.assertIsNone(result['multiple']['src'])
         self.assertFalse(result['duplicate']['prompt_matches'])
 
+    def test_standing_unlimited_authorization_proves_late_download_without_ledger(self):
+        self.ledger.unlink()
+        self.assertIsNone(self.proof())
+        active_path = self.fixture.storage / 'external_budget/active.json'
+        active_path.write_text(json.dumps({
+            'id': 'auth-videofusion-standing-production',
+            'status': 'APPROVED',
+            'limit_policy': 'LIMITED',
+            'limits': {'prompt': None, 'background': None},
+        }))
+        self.assertIsNone(self.proof())
+        active_path.write_text(json.dumps({
+            'id': 'auth-videofusion-standing-production',
+            'status': 'APPROVED',
+            'limit_policy': 'UNLIMITED_USER_AUTHORIZED',
+            'limits': {'prompt': None, 'background': None},
+        }))
+        proof = self.proof()
+        self.assertIsNotNone(proof)
+        self.assertTrue(proof['late_bound_image_recovery'])
+        self.assertEqual(proof['reservation_authorization_id'], 'auth-videofusion-standing-production')
+        self.assertEqual(proof['reservation_ledger_sha256'], hashlib.sha256(active_path.read_bytes()).hexdigest())
+
 
 class LateBoundOriginalBatchTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -456,4 +479,25 @@ class LateBoundOriginalBatchTests(unittest.IsolatedAsyncioTestCase):
         result=await self.production._resume_late_bound_background(self.task_id,'run-unit',self.fixture.proof())
         self.assertFalse(result['accepted']);self.assertEqual(result['error_code'],'AUTO_ADVANCE_DISABLED')
         self.assertEqual(self.repository.state()['batches'],before['batches'])
+
+    async def test_automatic_videofusion_receipt_with_ready_person_binds_late_download(self):
+        receipt_id = 'a' * 64
+        def set_ready_without_receipt(state):
+            state['assets'][1]['status'] = 'READY'
+            item = state['tasks'][0]['context']['person_serial_queues'][0]['items'][0]
+            item['ordinary_review_id'] = None
+            item['manual_review_id'] = None
+        self.repository.mutate(set_ready_without_receipt)
+        self.assertIsNone(self.binding())
+        def set_automatic_receipt(state):
+            state['tasks'][0]['context']['production']['videofusion_policy'] = {
+                'approval_version_id': receipt_id
+            }
+            item = state['tasks'][0]['context']['person_serial_queues'][0]['items'][0]
+            item['automatic_videofusion_receipt_id'] = receipt_id
+        self.repository.mutate(set_automatic_receipt)
+        self.production._automatic_videofusion_receipt_valid = lambda *args, **kwargs: True
+        binding = self.binding()
+        self.assertIsNotNone(binding)
+        self.assertEqual(binding['automatic_videofusion_receipt_id'], receipt_id)
 

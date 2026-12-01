@@ -87,10 +87,49 @@ _ALPHA_PIXEL_FORMATS = {
 # Low-level automation helpers
 # ---------------------------------------------------------------------------
 
+_SWIFT_AX_HELPER_LOCK = _threading.Lock()
+_SWIFT_HELPER_BINS: dict[str, Path] = {}
+
+
+def _compile_cached_swift_helper(name: str, code: str) -> Path | None:
+    """Compile and cache a native Swift helper binary once so calls execute in milliseconds."""
+    digest = hashlib.sha256(code.encode("utf-8")).hexdigest()[:12]
+    cache_key = f"{name}:{digest}"
+    target = Path(tempfile.gettempdir()) / f"vf-{name}-{digest}"
+    if _SWIFT_HELPER_BINS.get(cache_key) == target and target.is_file() and os.access(target, os.X_OK):
+        return target
+    with _SWIFT_AX_HELPER_LOCK:
+        if target.is_file() and os.access(target, os.X_OK):
+            _SWIFT_HELPER_BINS[cache_key] = target
+            return target
+        try:
+            with tempfile.TemporaryDirectory(prefix=f"vf-{name}-build-") as tmp:
+                src = Path(tmp) / f"{name}.swift"
+                out = Path(tmp) / name
+                src.write_text(code, encoding="utf-8")
+                comp = subprocess.run(
+                    ["swiftc", "-O", str(src), "-o", str(out)],
+                    capture_output=True, text=True, timeout=60,
+                )
+                if comp.returncode == 0 and out.is_file():
+                    tmp_dest = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+                    shutil.copy2(out, tmp_dest)
+                    os.chmod(tmp_dest, 0o755)
+                    tmp_dest.replace(target)
+                    _SWIFT_HELPER_BINS[cache_key] = target
+                    return target
+        except Exception:
+            pass
+    return None
+
+
 def _swift_click(x: int, y: int) -> None:
     code = (
         "import AppKit\n"
-        f"let p = CGPoint(x: {x}, y: {y})\n"
+        "guard CommandLine.arguments.count >= 3,\n"
+        "      let x = Double(CommandLine.arguments[1]),\n"
+        "      let y = Double(CommandLine.arguments[2]) else { exit(2) }\n"
+        "let p = CGPoint(x: x, y: y)\n"
         "CGEvent(mouseEventSource: nil, mouseType: .mouseMoved,"
         " mouseCursorPosition: p, mouseButton: .left)!.post(tap: .cghidEventTap)\n"
         "usleep(50_000)\n"
@@ -100,10 +139,14 @@ def _swift_click(x: int, y: int) -> None:
         "CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp,"
         " mouseCursorPosition: p, mouseButton: .left)!.post(tap: .cghidEventTap)\n"
     )
-    with tempfile.TemporaryDirectory(prefix="vf-ui-click-") as directory:
-        script = Path(directory) / "click.swift"
-        script.write_text(code, encoding="utf-8")
-        result = subprocess.run(["swift", str(script)], timeout=10, capture_output=True)
+    cached_bin = _compile_cached_swift_helper("click", code)
+    if cached_bin is not None:
+        result = subprocess.run([str(cached_bin), str(x), str(y)], timeout=10, capture_output=True)
+    else:
+        with tempfile.TemporaryDirectory(prefix="vf-ui-click-") as directory:
+            script = Path(directory) / "click.swift"
+            script.write_text(code, encoding="utf-8")
+            result = subprocess.run(["swift", str(script), str(x), str(y)], timeout=25, capture_output=True)
     if result.returncode != 0:
         detail = (result.stderr or result.stdout or b"")
         if isinstance(detail, bytes):
@@ -114,7 +157,10 @@ def _swift_click(x: int, y: int) -> None:
 def _swift_right_click(x: int, y: int) -> None:
     code = (
         "import AppKit\n"
-        f"let p = CGPoint(x: {x}, y: {y})\n"
+        "guard CommandLine.arguments.count >= 3,\n"
+        "      let x = Double(CommandLine.arguments[1]),\n"
+        "      let y = Double(CommandLine.arguments[2]) else { exit(2) }\n"
+        "let p = CGPoint(x: x, y: y)\n"
         "CGEvent(mouseEventSource: nil, mouseType: .mouseMoved,"
         " mouseCursorPosition: p, mouseButton: .left)!.post(tap: .cghidEventTap)\n"
         "usleep(80_000)\n"
@@ -124,10 +170,14 @@ def _swift_right_click(x: int, y: int) -> None:
         "CGEvent(mouseEventSource: nil, mouseType: .rightMouseUp,"
         " mouseCursorPosition: p, mouseButton: .right)!.post(tap: .cghidEventTap)\n"
     )
-    with tempfile.TemporaryDirectory(prefix="vf-ui-rclick-") as directory:
-        script = Path(directory) / "rclick.swift"
-        script.write_text(code, encoding="utf-8")
-        result = subprocess.run(["swift", str(script)], timeout=10, capture_output=True)
+    cached_bin = _compile_cached_swift_helper("rclick", code)
+    if cached_bin is not None:
+        result = subprocess.run([str(cached_bin), str(x), str(y)], timeout=10, capture_output=True)
+    else:
+        with tempfile.TemporaryDirectory(prefix="vf-ui-rclick-") as directory:
+            script = Path(directory) / "rclick.swift"
+            script.write_text(code, encoding="utf-8")
+            result = subprocess.run(["swift", str(script), str(x), str(y)], timeout=25, capture_output=True)
     if result.returncode != 0:
         detail = (result.stderr or result.stdout or b"")
         if isinstance(detail, bytes):
@@ -138,8 +188,13 @@ def _swift_right_click(x: int, y: int) -> None:
 def _swift_drag(x1: int, y1: int, x2: int, y2: int) -> None:
     code = (
         "import AppKit\n"
-        f"let p1 = CGPoint(x: {x1}, y: {y1})\n"
-        f"let p2 = CGPoint(x: {x2}, y: {y2})\n"
+        "guard CommandLine.arguments.count >= 5,\n"
+        "      let x1 = Double(CommandLine.arguments[1]),\n"
+        "      let y1 = Double(CommandLine.arguments[2]),\n"
+        "      let x2 = Double(CommandLine.arguments[3]),\n"
+        "      let y2 = Double(CommandLine.arguments[4]) else { exit(2) }\n"
+        "let p1 = CGPoint(x: x1, y: y1)\n"
+        "let p2 = CGPoint(x: x2, y: y2)\n"
         "CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: p1, mouseButton: .left)!.post(tap: .cghidEventTap)\n"
         "usleep(80_000)\n"
         "CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: p1, mouseButton: .left)!.post(tap: .cghidEventTap)\n"
@@ -153,10 +208,14 @@ def _swift_drag(x1: int, y1: int, x2: int, y2: int) -> None:
         "usleep(80_000)\n"
         "CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: p2, mouseButton: .left)!.post(tap: .cghidEventTap)\n"
     )
-    with tempfile.TemporaryDirectory(prefix="vf-ui-drag-") as directory:
-        script = Path(directory) / "drag.swift"
-        script.write_text(code, encoding="utf-8")
-        result = subprocess.run(["swift", str(script)], timeout=15, capture_output=True)
+    cached_bin = _compile_cached_swift_helper("drag", code)
+    if cached_bin is not None:
+        result = subprocess.run([str(cached_bin), str(x1), str(y1), str(x2), str(y2)], timeout=15, capture_output=True)
+    else:
+        with tempfile.TemporaryDirectory(prefix="vf-ui-drag-") as directory:
+            script = Path(directory) / "drag.swift"
+            script.write_text(code, encoding="utf-8")
+            result = subprocess.run(["swift", str(script), str(x1), str(y1), str(x2), str(y2)], timeout=30, capture_output=True)
     if result.returncode != 0:
         detail = (result.stderr or result.stdout or b"")
         if isinstance(detail, bytes):
@@ -193,20 +252,20 @@ def _as(script: str, timeout: int = 15) -> tuple[str, str]:
 
 
 def _activate() -> None:
+    activate_code = (
+        'import AppKit\n'
+        'for a in NSWorkspace.shared.runningApplications {\n'
+        '  if a.localizedName == "剪映专业版" || a.executableURL?.lastPathComponent == "VideoFusion-macOS" {\n'
+        '    _ = a.activate(options: [.activateAllWindows])\n'
+        '  }\n'
+        '}\n'
+    )
     try:
-        subprocess.run(
-            [
-                "swift", "-e",
-                'import AppKit\n'
-                'for a in NSWorkspace.shared.runningApplications {\n'
-                '  if a.localizedName == "剪映专业版" || a.executableURL?.lastPathComponent == "VideoFusion-macOS" {\n'
-                '    _ = a.activate(options: [.activateAllWindows])\n'
-                '  }\n'
-                '}\n',
-            ],
-            timeout=6,
-            capture_output=True,
-        )
+        cached_bin = _compile_cached_swift_helper("activate", activate_code)
+        if cached_bin is not None:
+            subprocess.run([str(cached_bin)], timeout=6, capture_output=True)
+        else:
+            subprocess.run(["swift", "-e", activate_code], timeout=15, capture_output=True)
     except Exception:
         pass
     try:
@@ -795,8 +854,12 @@ def _switch_is_on_cyan(x: int, y: int, w: int, h: int) -> bool:
             "print(Double(cyanCount) / Double(total))\n"
         )
         script = Path(directory) / "sw.swift"
-        script.write_text(code, encoding="utf-8")
-        res = subprocess.run(["swift", str(script), str(img_path)], capture_output=True, text=True, timeout=10)
+        cached_bin = _compile_cached_swift_helper("swcyan", code)
+        if cached_bin is not None:
+            res = subprocess.run([str(cached_bin), str(img_path)], capture_output=True, text=True, timeout=15)
+        else:
+            script.write_text(code, encoding="utf-8")
+            res = subprocess.run(["swift", str(script), str(img_path)], capture_output=True, text=True, timeout=30)
         try:
             ratio = float((res.stdout or "0").strip())
         except ValueError:
@@ -807,28 +870,36 @@ def _switch_is_on_cyan(x: int, y: int, w: int, h: int) -> bool:
 
 def _set_export_profile_live_qt(dlg_name: str) -> dict[str, object]:
     """Set and verify 一键超清 / 1080P / 60fps on live macOS JianyingPro custom Qt export controls."""
-    rows = _swift_ax_query([
+    def _query_rects(descs: Sequence[str]) -> dict[str, list[int] | None]:
+        rows = _swift_ax_query(list(descs))
+        found: dict[str, list[int] | None] = {}
+        for desc in descs:
+            # Prefer the wider/actionable rect when Jianying exposes a label + control pair.
+            cands = []
+            for r in rows:
+                if r.get("description") == desc:
+                    rp = [int(x) for x in r["rect"].split(",") if x.lstrip("-").isdigit()]
+                    if len(rp) == 4 and rp[2] > 0 and rp[3] > 0:
+                        cands.append(rp)
+            cands.sort(key=lambda rp: rp[2] * rp[3], reverse=True)
+            found[desc] = cands[0] if cands else None
+        return found
+
+    def _ocr_fps_value(rect: list[int]) -> list[dict[str, object]]:
+        items = _swift_ocr_rect(*rect)
+        if items:
+            return items
+        return _swift_ocr_rect(rect[0] - 6, rect[1] - 4, rect[2] + 12, rect[3] + 24)
+
+    initial_rects = _query_rects([
         "automationvideoEnhanceCheckBtn",
         "ExportSharpnessInput",
         "FrameRateInput",
         "ExportFormatInput",
     ])
-    def _rect_for(desc: str) -> list[int] | None:
-        # Prefer the wider/actionable rect when Jianying exposes a label + control pair.
-        cands = []
-        for r in rows:
-            if r.get("description") == desc:
-                rp = [int(x) for x in r["rect"].split(",") if x.lstrip("-").isdigit()]
-                if len(rp) == 4 and rp[2] > 0 and rp[3] > 0:
-                    cands.append(rp)
-        if not cands:
-            return None
-        cands.sort(key=lambda rp: rp[2] * rp[3], reverse=True)
-        return cands[0]
-
-    ultra_rect = _rect_for("automationvideoEnhanceCheckBtn")
-    res_rect = _rect_for("ExportSharpnessInput")
-    fps_rect = _rect_for("FrameRateInput")
+    ultra_rect = initial_rects.get("automationvideoEnhanceCheckBtn")
+    res_rect = initial_rects.get("ExportSharpnessInput")
+    fps_rect = initial_rects.get("FrameRateInput")
     print(f"[jianying-rpa] live_export_rects ultra={ultra_rect} res={res_rect} fps={fps_rect}", flush=True)
     if not ultra_rect or not res_rect or not fps_rect:
         raise RuntimeError("JIAN_YING_EXPORT_SETTING_CONTROL_UNAVAILABLE: live_qt_controls")
@@ -839,6 +910,12 @@ def _set_export_profile_live_qt(dlg_name: str) -> dict[str, object]:
         time.sleep(0.6)
     if not _switch_is_on_cyan(*ultra_rect):
         raise RuntimeError("JIAN_YING_EXPORT_ULTRA_CLEAR_NOT_ENABLED")
+
+    # Toggling 一键超清 expands the panel and shifts lower controls downward (~19px).
+    refreshed = _query_rects(["ExportSharpnessInput", "FrameRateInput"])
+    res_rect = refreshed.get("ExportSharpnessInput") or res_rect
+    fps_rect = refreshed.get("FrameRateInput") or fps_rect
+    print(f"[jianying-rpa] live_export_rects_after_ultra res={res_rect} fps={fps_rect}", flush=True)
 
     # 2) 分辨率 1080P
     res_ocr = _swift_ocr_rect(*res_rect)
@@ -859,7 +936,10 @@ def _set_export_profile_live_qt(dlg_name: str) -> dict[str, object]:
         raise RuntimeError("JIAN_YING_EXPORT_RESOLUTION_NOT_VERIFIED")
 
     # 3) 帧率 60fps
-    fps_ocr = _swift_ocr_rect(*fps_rect)
+    fps_refreshed = _query_rects(["FrameRateInput"]).get("FrameRateInput")
+    if fps_refreshed:
+        fps_rect = fps_refreshed
+    fps_ocr = _ocr_fps_value(fps_rect)
     fps_text = " ".join(str(it.get("text") or "") for it in fps_ocr)
     print(f"[jianying-rpa] export_fps_ocr={fps_ocr}", flush=True)
     if not re.search(r"(?<!\d)60(?:\s*fps|\s*帧)?(?!\d)", fps_text, re.IGNORECASE):
@@ -867,14 +947,21 @@ def _set_export_profile_live_qt(dlg_name: str) -> dict[str, object]:
         time.sleep(0.6)
         pop_fps = _swift_ocr_rect(fps_rect[0] - 10, fps_rect[1] - 10, fps_rect[2] + 20, 280)
         print(f"[jianying-rpa] export_fps_popup={pop_fps}", flush=True)
+        fps_matches = [
+            it for it in pop_fps
+            if re.search(r"(?<!\d)60(?:\s*fps|\s*帧)?(?!\d)", str(it.get("text") or ""), re.IGNORECASE)
+        ]
         target_fps = next(
-            (it for it in pop_fps if re.search(r"(?<!\d)60(?:\s*fps|\s*帧)?(?!\d)", str(it.get("text") or ""), re.IGNORECASE)),
-            None,
+            (it for it in fps_matches if int(it.get("cy", 0)) > fps_rect[1]),
+            fps_matches[0] if fps_matches else None,
         )
         if target_fps:
             _swift_click(int(target_fps["cx"]), int(target_fps["cy"]))
             time.sleep(0.6)
-        fps_ocr = _swift_ocr_rect(*fps_rect)
+        fps_refreshed2 = _query_rects(["FrameRateInput"]).get("FrameRateInput")
+        if fps_refreshed2:
+            fps_rect = fps_refreshed2
+        fps_ocr = _ocr_fps_value(fps_rect)
         fps_text = " ".join(str(it.get("text") or "") for it in fps_ocr)
         print(f"[jianying-rpa] export_fps_readback={fps_ocr}", flush=True)
     if not re.search(r"(?<!\d)60(?:\s*fps|\s*帧)?(?!\d)", fps_text, re.IGNORECASE):
@@ -1104,40 +1191,9 @@ def _set_media_bin_search(query: str) -> bool:
     return True
 
 
-_SWIFT_AX_HELPER_LOCK = _threading.Lock()
-_SWIFT_AX_HELPER_BIN: Path | None = None
-
-
 def _swift_ax_query_binary(code: str) -> Path | None:
     """Compile and cache the native Swift AX helper once so each AX query takes ~50ms."""
-    global _SWIFT_AX_HELPER_BIN
-    digest = hashlib.sha256(code.encode("utf-8")).hexdigest()[:12]
-    target = Path(tempfile.gettempdir()) / f"vf-axquery-{digest}"
-    if _SWIFT_AX_HELPER_BIN == target and target.is_file() and os.access(target, os.X_OK):
-        return target
-    with _SWIFT_AX_HELPER_LOCK:
-        if target.is_file() and os.access(target, os.X_OK):
-            _SWIFT_AX_HELPER_BIN = target
-            return target
-        try:
-            with tempfile.TemporaryDirectory(prefix="vf-axbuild-") as tmp:
-                src = Path(tmp) / "axdump.swift"
-                out = Path(tmp) / "axdump"
-                src.write_text(code, encoding="utf-8")
-                comp = subprocess.run(
-                    ["swiftc", "-O", str(src), "-o", str(out)],
-                    capture_output=True, text=True, timeout=60,
-                )
-                if comp.returncode == 0 and out.is_file():
-                    tmp_dest = target.with_name(f".{target.name}.{os.getpid()}.tmp")
-                    shutil.copy2(out, tmp_dest)
-                    os.chmod(tmp_dest, 0o755)
-                    tmp_dest.replace(target)
-                    _SWIFT_AX_HELPER_BIN = target
-                    return target
-        except Exception:
-            pass
-    return None
+    return _compile_cached_swift_helper("axquery", code)
 
 
 def _swift_ax_query(
@@ -1312,8 +1368,12 @@ def _swift_ocr_rect(x: int, y: int, w: int, h: int, *, save_path: Path | None = 
             "}\n"
         )
         script = Path(directory) / "ocr.swift"
-        script.write_text(swift_code, encoding="utf-8")
-        res = subprocess.run(["swift", str(script), str(img_path)], capture_output=True, text=True, timeout=15)
+        cached_bin = _compile_cached_swift_helper("ocr", swift_code)
+        if cached_bin is not None:
+            res = subprocess.run([str(cached_bin), str(img_path)], capture_output=True, text=True, timeout=25)
+        else:
+            script.write_text(swift_code, encoding="utf-8")
+            res = subprocess.run(["swift", str(script), str(img_path)], capture_output=True, text=True, timeout=45)
         items: list[dict[str, object]] = []
         for line in res.stdout.splitlines():
             parts = line.split("\t")
@@ -3078,12 +3138,15 @@ def _export_mov(
     # Open export dialog via MainWindowTitleBarExportBtn or Cmd+E.
     _activate()
     time.sleep(0.3)
+    _dismiss_jianying_popups()
     exp_btns = _swift_ax_query(["MainWindowTitleBarExportBtn"])
     clicked_btn = False
+    exp_btn_rect: list[int] | None = None
     for r in exp_btns:
         if r.get("title") == "MainWindowTitleBarExportBtn" or r.get("description") == "MainWindowTitleBarExportBtn":
             rp = [int(x) for x in r["rect"].split(",") if x.lstrip("-").isdigit()]
             if len(rp) == 4 and rp[2] > 0 and rp[3] > 0:
+                exp_btn_rect = rp
                 print(f"[jianying-rpa] clicking_export_btn={r}", flush=True)
                 _swift_click(rp[0] + max(1, rp[2] // 2), rp[1] + max(1, rp[3] // 2))
                 clicked_btn = True
@@ -3120,8 +3183,70 @@ def _export_mov(
             dlg_name = candidates[0]
             break
         if wait_attempts == 4:
-            # Fallback Cmd+E if titlebar button did not open it.
-            _as(f'tell application "System Events" to tell process "{JIANYING_APP}" to keystroke "e" using command down')
+            # Frontmost-verified Cmd+E fallback if titlebar button did not open it.
+            _activate()
+            time.sleep(0.4)
+            sent = _send_jianying_keystroke_cmd("e")
+            print(f"[jianying-rpa] export_fallback_cmd_e sent={sent}", flush=True)
+        elif wait_attempts == 8:
+            _dismiss_jianying_popups()
+            _activate()
+            time.sleep(0.4)
+            retry_rect = exp_btn_rect
+            try:
+                for r in _swift_ax_query(["MainWindowTitleBarExportBtn"]):
+                    if r.get("title") == "MainWindowTitleBarExportBtn" or r.get("description") == "MainWindowTitleBarExportBtn":
+                        rp = [int(x) for x in r["rect"].split(",") if x.lstrip("-").isdigit()]
+                        if len(rp) == 4 and rp[2] > 0 and rp[3] > 0:
+                            retry_rect = rp
+                            break
+            except Exception:
+                pass
+            if retry_rect is not None:
+                print(f"[jianying-rpa] export_retry_click_btn rect={retry_rect}", flush=True)
+                _swift_click(retry_rect[0] + max(1, retry_rect[2] // 2), retry_rect[1] + max(1, retry_rect[3] // 2))
+            try:
+                out_ax, err_ax = _as(
+                    f'tell application "System Events" to tell process "{JIANYING_APP}" to '
+                    'perform action "AXPress" of button "MainWindowTitleBarExportBtn" of window "剪映专业版"',
+                    timeout=6,
+                )
+                print(f"[jianying-rpa] export_retry_axpress out={out_ax!r} err={err_ax!r}", flush=True)
+            except Exception as ax_exc:
+                print(f"[jianying-rpa] export_retry_axpress_err={ax_exc!r}", flush=True)
+        elif wait_attempts in (12, 18):
+            try:
+                diag_rows = _swift_ax_query(["ExportOkBtn", "ExportFileNameInput", "导出", "关闭", "取消", "忽略", "我知道了", "稍后"])
+            except Exception as diag_exc:
+                diag_rows = []
+                print(f"[jianying-rpa] export_wait_diag attempt={wait_attempts} err={diag_exc!r}", flush=True)
+            if diag_rows:
+                sample = " ".join(
+                    f"[{r.get('role','')}|t={r.get('title','')}|d={r.get('description','')}|v={r.get('value','')}|r={r.get('rect','')}]"
+                    for r in diag_rows[:25]
+                )
+                print(f"[jianying-rpa] export_wait_diag attempt={wait_attempts} count={len(diag_rows)} sample={sample[:1200]}", flush=True)
+                if any(
+                    r.get("description") in {"ExportOkBtn", "ExportFileNameInput"}
+                    or r.get("title") in {"ExportOkBtn", "ExportFileNameInput"}
+                    for r in diag_rows
+                ):
+                    print("[jianying-rpa] export_controls_found_in_main_window", flush=True)
+                    dlg_name = win_names_out.split(",")[0].strip() or "剪映专业版"
+                    break
+                dismissed = False
+                for r in diag_rows:
+                    hay = f"{r.get('title','')} {r.get('value','')} {r.get('description','')}"
+                    if any(tok in hay for tok in ("我知道了", "稍后", "以后再说", "暂不更新", "跳过")):
+                        rp = [int(x) for x in str(r.get("rect") or "").split(",") if x.lstrip("-").isdigit()]
+                        if len(rp) == 4 and rp[2] > 0 and rp[3] > 0:
+                            print(f"[jianying-rpa] dismissing_export_blocker={r}", flush=True)
+                            _swift_click(rp[0] + max(1, rp[2] // 2), rp[1] + max(1, rp[3] // 2))
+                            time.sleep(0.5)
+                            dismissed = True
+                            break
+                if dismissed:
+                    _send_jianying_keystroke_cmd("e")
         if wait_attempts > 25:
             raise RuntimeError(f"JIAN_YING_EXPORT_DIALOG_TIMEOUT: wins={win_names_out!r}")
         time.sleep(1.0)

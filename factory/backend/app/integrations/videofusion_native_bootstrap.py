@@ -106,6 +106,7 @@ def _valid_entry(row, root):
             | {"source_video": str(source), "source_entry_sha256": entry_digest, "reference_images": references})
 
 
+
 def _reviewed_entries(path, root):
     if path.is_symlink():
         raise ValueError("FACTORY_WATERMARK_MANIFEST_SYMLINK")

@@ -1,0 +1,125 @@
+import sys
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from analyzer import cluster_faces, score_clusters  # noqa: E402
+from config import load_config  # noqa: E402
+from core import (age_group, estimate_yaw, fade_by_angle, fade_by_visibility, iou, lab_match, box_mask)  # noqa: E402
+from face_synthesizer import build_prompt, nationality, passes_similarity  # noqa: E402
+from stream_compose import _analysis_cache_key  # noqa: E402
+
+
+def unit(*values):
+    v = np.array(values, dtype=np.float32)
+    return v / np.linalg.norm(v)
+
+
+class LogicTests(unittest.TestCase):
+    def test_yaw_is_small_for_frontal_and_large_for_profile(self):
+        frontal = np.array([[30, 40], [70, 40], [50, 60], [35, 80], [65, 80]], np.float32)
+        profile = np.array([[30, 40], [70, 40], [74, 60], [40, 80], [68, 80]], np.float32)
+        self.assertLess(estimate_yaw(frontal), 5)
+        self.assertGreater(estimate_yaw(profile), 50)
+
+    def test_angle_fade_is_linear_between_start_and_end(self):
+        self.assertEqual(fade_by_angle(40, 50, 65), 1.0)
+        self.assertAlmostEqual(fade_by_angle(57.5, 50, 65), .5)
+        self.assertEqual(fade_by_angle(70, 50, 65), 0.0)
+
+    def test_visibility_fade_skips_heavily_covered_face(self):
+        self.assertEqual(fade_by_visibility(.6, .5, .32), 1.0)
+        self.assertEqual(fade_by_visibility(.30, .5, .32), 0.0)
+        self.assertAlmostEqual(fade_by_visibility(.41, .5, .32), .5)
+
+    def test_primary_speaker_is_the_frequent_large_central_face(self):
+        host, bystander = unit(1, 0, 0, .1), unit(0, 1, 0, .1)
+        observations = []
+        for frame in range(10):
+            observations.append({"frame": frame, "embedding": host, "area": .12, "center": .9})
+            if frame < 3:
+                observations.append({"frame": frame, "embedding": bystander, "area": .02, "center": .2})
+        ranked = score_clusters(cluster_faces(observations, .45), 10)
+        self.assertEqual(len(ranked), 2)
+        self.assertGreater(float(np.dot(ranked[0]["centroid"], host)), .99)
+        self.assertGreater(ranked[0]["score"], ranked[1]["score"] * 2)
+
+    def test_iou(self):
+        self.assertAlmostEqual(iou(np.array([0, 0, 10, 10.]), np.array([0, 0, 10, 10.])), 1.0)
+        self.assertEqual(iou(np.array([0, 0, 1, 1.]), np.array([5, 5, 6, 6.])), 0.0)
+
+    def test_age_group_buckets(self):
+        self.assertEqual(age_group("20-29"), "20s")
+        self.assertEqual(age_group("30-39"), "30s")
+        self.assertEqual(age_group("60-69"), "40s+")
+
+    def test_country_gender_prompt_selection(self):
+        self.assertEqual(nationality("美国"), "American")
+        self.assertEqual(nationality("jp"), "Japanese")
+        self.assertEqual(nationality("Atlantis"), "")
+        prompt = build_prompt("德国", "female", "30s")
+        self.assertIn("German woman", prompt)
+        self.assertIn("no glasses", prompt)
+        self.assertIn("German man", build_prompt("DE", "male", "20s"))
+
+    def test_lab_match_moves_colour_toward_reference_on_visible_pixels_only(self):
+        source = np.full((64, 64, 3), (90, 100, 150), np.uint8)
+        reference = np.full((64, 64, 3), (120, 140, 200), np.uint8)
+        weight = np.ones((64, 64), np.float32)
+        out = lab_match(source, reference, weight)
+        self.assertLess(abs(int(out.mean()) - int(reference.mean())), abs(int(source.mean()) - int(reference.mean())))
+        self.assertTrue(np.array_equal(lab_match(source, reference, np.zeros((64, 64), np.float32)), source))
+
+    def test_box_mask_keeps_face_interior_opaque_and_fades_borders(self):
+        for blur in (0.12, 0.28):
+            m = box_mask(256, blur)
+            self.assertGreaterEqual(m[128, 128], .99)
+            self.assertGreaterEqual(m[int(.40 * 256), int(.36 * 256)], .99)
+            self.assertGreaterEqual(m[int(.72 * 256), 128], .99)
+            self.assertLess(m[0, 0], 0.3)
+
+    def test_config_validation(self):
+        cfg = load_config(overrides={"multi_host_mode": "swap_top_two"})
+        self.assertEqual(cfg["multi_host_mode"], "swap_top_two")
+        self.assertEqual(cfg["swap_passes"], 2)
+        self.assertFalse(cfg["enhancer_enabled"])
+        self.assertEqual(cfg["frame_stride_60fps"], 2)
+        with self.assertRaises(ValueError):
+            load_config(overrides={"multi_host_mode": "everyone"})
+        with self.assertRaises(ValueError):
+            load_config(overrides={"enhancer_blend": 2})
+        with self.assertRaises(ValueError):
+            load_config(overrides={"frame_stride_60fps": 3})
+
+    def test_diversity_and_lab_strength(self):
+        p1 = build_prompt("MX", "female", "20s", variant_idx=0)
+        p2 = build_prompt("MX", "female", "20s", variant_idx=1)
+        self.assertNotEqual(p1, p2)
+        host = unit(1, 0, 0, 0)
+        close = unit(0.95, 0.2, 0, 0)
+        far = unit(0, 1, 0, 0)
+        ok_close, _ = passes_similarity(close, host_embedding=host, max_host_similarity=0.35)
+        ok_far, _ = passes_similarity(far, host_embedding=host, exclude_embeddings=[unit(0, 0, 1, 0)], max_host_similarity=0.35, dedup_similarity=0.55)
+        self.assertFalse(ok_close)
+        self.assertTrue(ok_far)
+        src = np.full((32, 32, 3), (80, 90, 120), np.uint8)
+        ref = np.full((32, 32, 3), (140, 160, 200), np.uint8)
+        w = np.ones((32, 32), np.float32)
+        self.assertTrue(np.array_equal(lab_match(src, ref, w, strength=0.0), src))
+        half = lab_match(src, ref, w, strength=0.5)
+        full = lab_match(src, ref, w, strength=1.0)
+        self.assertGreater(int(full.mean()), int(half.mean()))
+        self.assertGreater(int(half.mean()), int(src.mean()))
+
+    def test_analysis_cache_key_changes_with_stride(self):
+        cfg = load_config()
+        k1 = _analysis_cache_key("a" * 64, cfg, 1)
+        k2 = _analysis_cache_key("a" * 64, cfg, 2)
+        self.assertNotEqual(k1, k2)
+
+
+if __name__ == "__main__":
+    unittest.main()

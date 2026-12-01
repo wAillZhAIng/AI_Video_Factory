@@ -4,7 +4,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock,patch
 STAGE=Path(__file__).resolve().parents[1]/'app/integrations'
-NODE='/Users/xiaoyao/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node'
+import shutil
+NODE=shutil.which('node') or '/usr/local/bin/node'
 def load(name):
  spec=importlib.util.spec_from_file_location('stage_'+name,STAGE/(name+'.py'));module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module);return module
 H=load('factory_shadowbot_chatgpt')
@@ -167,7 +168,7 @@ class FullResultContractTests(unittest.TestCase):
  unchanged=RetryHandlerTests.unchanged
  def prepare_contract(self):
   C=H._explicit_retry_contract()
-  original=Path('/Users/xiaoyao/AI_Video_Factory/storage/rpa/backgrounds/tsk-20261030133950088911-5488ce0a/25da467d3069fcf354ca4ef2598b9e8028b823e57a80005e6a410d66635aeb4e/BG10/background_image_request.json')
+  original=Path('/Users/example/AI_Video_Factory/storage/rpa/backgrounds/tsk-20261030133950088911-5488ce0a/25da467d3069fcf354ca4ef2598b9e8028b823e57a80005e6a410d66635aeb4e/BG10/background_image_request.json')
   instruction=json.loads(original.read_text())['instruction'];wanted=' '.join(instruction.split())
   b={k:('f'*64 if k.endswith('_sha256') or k=='watermark_fingerprint' else 'fixture-'+k) for k in C.KEYS}
   b.update(task_id=C.TASK,prompt_id=C.PROMPT,original_run_id=C.ORIGINAL_RUN,original_execution_id=C.ORIGINAL_EXEC,original_identity=C.ORIGINAL_IDENTITY,instruction_sha256=C.INSTRUCTION_SHA,conversation_url=C.CHAT,cursor=0)

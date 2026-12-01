@@ -1,7 +1,7 @@
 # AI Video Factory（Video Automation Studio）
 
 一套面向短视频电商批量生产的**本机全自动视频工厂工作台**，覆盖：
-**关键词采集 → 原片入库 → 剪映精细抠像（RGB + Alpha）→ 20 组视觉提示词生成 → 影刀/ChatGPT 自动生背景 → 本地 FFmpeg 批量合成 20 条成片 → 质量核验与按日自动归档**。
+**关键词采集 → 原片入库 → 剪映精细抠像（RGB + Alpha）→ 20 组视觉提示词生成 → 影刀/ChatGPT 自动生背景 → 方案 A 抠像后流式换脸 + 本地 FFmpeg 批量合成 20 条成片 → 质量核验与按日自动归档**。
 
 仓库内只包含**纯净源码、跨平台安装/启动脚本与配置模板**，不含任何本地数据库、运行时缓存、个人账号状态、API 密钥或私有路径。
 
@@ -15,6 +15,7 @@
 | `factory/frontend` | Next.js 工作台界面（素材管理、剪映抠像队列、生产批次、背景与成片追踪） |
 | `factory/backend` | FastAPI 生产调度中心、资产注册、串行队列、允许重复计费不卡死策略、按日自动归档 |
 | `cutout/` | 内置剪映专业版精细抠像队列服务（原生 Swift AX 防卡死、每 2 条自动轮换草稿、Alpha 质量门禁） |
+| `faceswap/` | 方案 A 抠像后流式换脸与人脸库引擎（单次人像分析缓存、30fps 换脸步进加速、双轮强化差异、手动上传 + 本地 AI 生脸） |
 | `background_engine/` | 视觉模型 20 组场景提示词生成（支持无限次归档重试）与 ChatGPT / 影刀 RPA 队列协议 |
 | `collector/` | 读取关键词/商品图、Chrome CDP 采集 TikTok、按规则筛选并交 VidBee / 授权下载器入库 |
 | `factory/scripts/shadowbot_factory_task.py` | 影刀（ShadowBot）本机循环消费流程统一入口 |
@@ -69,7 +70,7 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 ```
 
 安装脚本会自动完成：
-1. 为 `factory/backend`、`collector`、`cutout`、`background_engine` 创建各自独立的 `.venv` 并安装所需 Python 依赖；
+1. 为 `factory/backend`、`collector`、`cutout`、`background_engine` 创建各自独立的 `.venv` 并安装所需 Python 依赖；若本机已安装 Python 3.12+，自动初始化 `faceswap/.venv` 与 `faceswap/config.yaml` 并拉取本地换脸 ONNX 模型；
 2. 在 `factory/frontend` 执行 `npm ci` 安装前端依赖；
 3. 自动从 `*.example` 复制生成本地私有配置文件（`config.yaml` 与 `.env`，已列入 `.gitignore`，不会误提交）；
 4. 自动写入 `~/.config/videoautomation-studio/root`，让影刀入口 `shadowbot_factory_task.py` 自动定位本机项目根目录。

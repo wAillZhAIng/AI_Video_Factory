@@ -102,7 +102,7 @@ class PreviewWindowRecoveryTests(HistoryHoldFixture):
  def test_submitted_window_failure_allows_only_explicit_download(self):
   from app.integrations.background_download_repair import permit_bound_download
   self.preview_failure();self.assertTrue(h.submitted_window_image_failure(self.path,self.request));proof=self.proof();self.assertTrue(proof['lookup_only']);self.assertFalse(proof['completed'])
-  with patch.object(h,'LEGACY_CONSUMER',__import__('pathlib').Path('/Users/xiaoyao/video_auto/shadowbot_chatgpt.py')):
+  with patch.object(h,'LEGACY_CONSUMER',__import__('pathlib').Path('/Users/example/video_auto/shadowbot_chatgpt.py')):
    self.assertEqual(h.next_request(self.storage/'rpa/rpa_queue'),'');permit_bound_download(proof)
    self.assertEqual(h.next_request(self.storage/'rpa/rpa_queue'),str(self.path));self.assertEqual(h.next_request(self.storage/'rpa/rpa_queue'),'')
   receipt=self.directory/'rpa_submit_receipt.json';d=json.loads(receipt.read_text());a.write(receipt,{**d,'status':'click_pending'});self.assertFalse(h.submitted_window_image_failure(self.path,self.request))

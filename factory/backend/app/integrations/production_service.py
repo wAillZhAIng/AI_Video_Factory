@@ -241,6 +241,7 @@ class ProductionService:
     # instance may never gain the retired cutout route merely because it lacks
     # the initialization-time marker.
     jianying_cutout_only = True
+    faceswap = None
 
     def _history_guard(self, *, task_ids=(), batch_id=None, asset_id=None, state=None):
         try:
@@ -1278,7 +1279,8 @@ class ProductionService:
                         "batch_id": batch_id, "status": task.get("status"), "stage": stage,
                         "route": self.workflow_route(task_id, stage),
                         "message": "该纯人像已有运行中的生产任务；已复用，不重复抠像或重复排队"}
-            if task.get("status") in {"WAITING_REVIEW", "WAITING_MANUAL", "COMPLETED"}:
+            if task.get("status") in {"WAITING_REVIEW", "WAITING_MANUAL"} or (
+                    task.get("status") == "COMPLETED" and entry_stage == "review"):
                 waiting_stage = production.get("waiting", {}).get("stage")
                 stage = "review" if task.get("status") == "WAITING_REVIEW" and waiting_stage in {"review", "quality"} else entry_stage
                 return {"accepted": True, "reused": True, "task_id": task_id, "asset_id": asset_id,
@@ -1287,7 +1289,7 @@ class ProductionService:
                         "message": "该纯人像已有待审核或已完成状态；已按真实背景/合成资产打开对应阶段，不重复执行"}
             if not task.get("collector_result") or task["collector_result"].get("error_code"):
                 raise HTTPException(409, "SOURCE_CONTEXT_NOT_READY：任务没有已确认的采集结果，未重新采集")
-            retry = task.get("status") == "FAILED"
+            retry = task.get("status") in {"FAILED", "COMPLETED"}
 
         if entry_stage == "review":
             return {"accepted": True, "reused": True, "task_id": task_id, "asset_id": asset_id,
@@ -1296,12 +1298,15 @@ class ProductionService:
                     "message": "当前人物对应的背景与成片已存在或首条成片仍待审核；未重复提交合成"}
 
         result = await self.start([task_id], retry=retry, stage=entry_stage,
-                                  prompt_id=entry_prompt_id, person_asset_id=asset_id,
+                                  prompt_id=None if entry_stage == "compose" else entry_prompt_id, person_asset_id=asset_id,
                                   serial_queue_id=expected_serial_queue_id, _serial_authorization_retry=_serial_authorization_retry)
         await self.launch(result["batch_id"])
+        message = ("已复用纯人像 RGB + Alpha 母资产（无需重新抠像），进入背景与人脸合成阶段"
+                   if entry_stage == "compose"
+                   else "已复用纯人像 RGB + Alpha 母资产，先进入背景生成/验证阶段；背景未 READY 前不会启动合成")
         return {**result, "task_id": task_id, "asset_id": asset_id, "reused": False, "stage": entry_stage,
                 "route": self.workflow_route(task_id, entry_stage),
-                "message": "已复用纯人像 RGB + Alpha 母资产，先进入背景生成/验证阶段；背景未 READY 前不会启动合成"}
+                "message": message}
 
     @staticmethod
     def _person_is_local_only(task, person_id):
@@ -5840,12 +5845,13 @@ class ProductionService:
                 return None
             item=group['items'][group['cursor']]
             if (item.get('task_id')!=task['id']
-                    or sum(bool(item.get(k)) for k in ('ordinary_review_id','manual_review_id')) != 1
+                    or sum(bool(item.get(k)) for k in ('ordinary_review_id','manual_review_id','automatic_videofusion_receipt_id')) != 1
                     or not self._serial_member_matches(task,item)):
                 return None
             person=find(state,'assets',item['person_asset_id'])
             reference=person.get('legacy_reference',{})
-            if (person.get('status')!='approved' or person.get('registry_status')!='registered'
+            expected_statuses={'READY','approved'} if item.get('automatic_videofusion_receipt_id') else {'approved'}
+            if (person.get('status') not in expected_statuses or person.get('registry_status')!='registered'
                     or len(reference.get('manifest_sha256',''))!=64):
                 return None
             prompts=[p for p in state.get('prompts',[]) if p.get('id')==proof.get('prompt_id')
@@ -5885,6 +5891,7 @@ class ProductionService:
                 'manifest_sha256':reference['manifest_sha256'],'source_asset_id':item['source_asset_id'],
                 'source_sha256':item['source_sha256'],'ordinary_review_id':item.get('ordinary_review_id'),
                 **({'manual_review_id':item['manual_review_id']} if item.get('manual_review_id') else {}),
+                **({'automatic_videofusion_receipt_id':item['automatic_videofusion_receipt_id']} if item.get('automatic_videofusion_receipt_id') else {}),
                 'prompt_id':proof['prompt_id'],**{k:proof[k] for k in desktop.LATE_DOWNLOAD_PROOF_KEYS}}
         except (HTTPException,OSError,ValueError,KeyError,TypeError,AttributeError):
             return None
@@ -5909,7 +5916,8 @@ class ProductionService:
                 return None
             item=group['items'][group['cursor']]
             if any(item.get(k)!=binding.get(k) for k in ('task_id','person_asset_id','rgb_sha256','alpha_sha256',
-                                                        'source_asset_id','source_sha256','ordinary_review_id','manual_review_id')):
+                                                        'source_asset_id','source_sha256','ordinary_review_id','manual_review_id',
+                                                        'automatic_videofusion_receipt_id')):
                 return None
             person=find(state,'assets',binding['person_asset_id'])
             if person.get('legacy_reference',{}).get('manifest_sha256')!=binding.get('manifest_sha256'):
@@ -6902,10 +6910,11 @@ class ProductionService:
                                     "RETIRED_MANUAL_EXECUTION_BLOCKED", batch_id=batch_id)
             return
         if self._uses_videofusion_policy(production, selected_person):
-            serial = self._serial_active(state)
-            if not serial or serial["items"][serial["cursor"]]["task_id"] != task_id:
-                self._wait(task_id, "VIDEOFUSION_SERIAL_QUEUE_REQUIRED", "person", "当前人物没有对应的生产队列，未提交背景请求。")
-                return
+            if production.get("requested_stage") != "compose":
+                serial = self._serial_active(state)
+                if not serial or serial["items"][serial["cursor"]]["task_id"] != task_id:
+                    self._wait(task_id, "VIDEOFUSION_SERIAL_QUEUE_REQUIRED", "person", "当前人物没有对应的生产队列，未提交背景请求。")
+                    return
             if production.get("requested_stage") in {"cutout", "person"}:
                 self._wait(task_id, "VIDEOFUSION_CUTOUT_REQUIRED", "person", "此任务的人像由 VideoFusion Studio 处理和审核。")
                 return
@@ -7125,7 +7134,11 @@ class ProductionService:
             composition = self._asset(task_id, "compose", prompt["id"], person=person, background=background)
             rendered = composition is None or (requested == "compose" and not automatic_videofusion)
             if rendered:
-                outcome = await self._video_stage(batch_id, task_id, "compose", {**context, "job": job, "person_asset": person, "background_asset": background}, prompt=prompt)
+                compose_context = {**context, "job": job, "person_asset": person, "background_asset": background}
+                if self.faceswap is not None:
+                    live_state = self.repository.state()
+                    compose_context["faceswap"] = self.faceswap.build_compose_payload(find(live_state, "tasks", task_id), person, prompt, state=live_state)
+                outcome = await self._video_stage(batch_id, task_id, "compose", compose_context, prompt=prompt)
                 if not outcome or outcome["status"] != "READY":
                     if ordinal == 1:
                         self._hold_first_composition(task_id, "compose", prompt, outcome)
@@ -7190,6 +7203,21 @@ class ProductionService:
                 return
         if completed != [i for i in range(1,21) if i not in skipped_ordinals]:
             self._task_failure(task_id, 'BACKGROUND_SEQUENCE_INCOMPLETE', '尚未核验全部 20 个背景成片；保留已完成结果')
+            return
+        if automatic_videofusion and requested == "compose" and self._serial_active(self.repository.state()) is None:
+            def finish_recompose(current):
+                live_task = find(current, "tasks", task_id)
+                live_batch = next((b for b in current.get("batches", []) if b.get("id") == batch_id), None)
+                finished_at = now()
+                live_task.update(status="COMPLETED", current_stage="final", progress=100, updated_at=finished_at)
+                if live_batch:
+                    live_batch.update(status="COMPLETED", active_task_id=None, updated_at=finished_at)
+                    for b_item in live_batch.get("items", []):
+                        if b_item.get("task_id") == task_id:
+                            b_item.update(status="COMPLETED", stage="final")
+                audit(current, "production.recompose_completed", batch_id,
+                      f"已复用纯人像与已保存背景重新合成 {len(serial_evidence)} 条成片", task_id)
+            self.repository.mutate(finish_recompose)
             return
         if skipped_ordinals:
             self._serial_complete(task_id, person, serial_evidence,skipped_ordinals=skipped_ordinals)
@@ -7818,7 +7846,11 @@ class ProductionService:
                 self._task_status(task_id, "WAITING_REVIEW", "review")
                 return
             job = {"id": f"BG{prompt['ordinal']:02d}", "prompt": prompt["prompt"], "negative_prompt": prompt["negative_prompt"], "scene": prompt["scene_type"]}
-            outcome = await self._video_stage(batch_id, task_id, "compose", {**context, "job": job, "person_asset": person, "background_asset": background}, prompt=prompt)
+            compose_context = {**context, "job": job, "person_asset": person, "background_asset": background}
+            if self.faceswap is not None:
+                live_state = self.repository.state()
+                compose_context["faceswap"] = self.faceswap.build_compose_payload(find(live_state, "tasks", task_id), person, prompt, state=live_state)
+            outcome = await self._video_stage(batch_id, task_id, "compose", compose_context, prompt=prompt)
             if outcome and outcome["status"] == "READY":
                 composition = self._asset(task_id, "compose", prompt_id, person=person, background=background)
                 if composition:
@@ -8437,7 +8469,16 @@ class ProductionService:
             return provider.implementation_fingerprint()
         return provider.assets.implementation_fingerprint(stage)
 
-    def _fingerprint(self, task, kind, prompt_id=None, person=None, background=None, *, implementation=None):
+    def _compose_faceswap_token(self, task, person, prompt_id, *, state=None):
+        if self.faceswap is None or person is None or not prompt_id:
+            return None
+        current_state = self.repository.state() if state is None else state
+        prompt = next((row for row in current_state.get("prompts", []) if row.get("id") == prompt_id), None)
+        if prompt is None:
+            return None
+        return self.faceswap.compose_fingerprint_token(task, person, prompt, state=current_state)
+
+    def _fingerprint(self, task, kind, prompt_id=None, person=None, background=None, *, implementation=None, state=None):
         config = self.settings.legacy_video_auto_root / "config.yaml"
         configuration = file_hash(config) if config.is_file() else "MISSING"
         # The retired Factory/Comfy cutout workflow is never part of an active
@@ -8456,6 +8497,9 @@ class ProductionService:
             values["alpha_sha256"] = person.get("legacy_reference", {}).get("alpha_sha256")
         if kind == "compose":
             values["generation"] = task["context"].get("production", {}).get("compose_generation", 1)
+            fs_token = self._compose_faceswap_token(task, person, prompt_id, state=state)
+            if fs_token is not None:
+                values["faceswap"] = fs_token
         return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
 
     def _asset(self, task_id, kind, prompt_id=None, *, person=None, background=None, state=None, implementation=None):
@@ -8498,7 +8542,7 @@ class ProductionService:
         # they are downstream of an immutable Jianying person receipt.
         if implementation is None and kind == "compose":
             implementation = self._media_implementation("compose")
-        fingerprint = self._fingerprint(task, kind, prompt_id, person, background, implementation=implementation)
+        fingerprint = self._fingerprint(task, kind, prompt_id, person, background, implementation=implementation, state=state)
         return next((asset for asset in reversed(state["assets"]) if asset["task_id"] == task_id and asset["type"] == kind
                      and self.business_asset(asset) and asset["registry_status"] == "registered" and asset["status"] not in {"rejected", "failed"}
                      and (prompt_id is None or asset.get("legacy_reference", {}).get("prompt_id") == prompt_id)

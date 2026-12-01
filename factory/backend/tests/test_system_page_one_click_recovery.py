@@ -9,7 +9,7 @@ from test_background_bound_download import OriginalDownloadProofTests
 
 class SystemPresubmitTests(FactoryRPAPresubmitRecoveryTests):
     def setUp(self):
-        legacy_patch=patch.object(handler,'LEGACY_CONSUMER',Path('/Users/xiaoyao/video_auto/shadowbot_chatgpt.py'))
+        legacy_patch=patch.object(handler,'LEGACY_CONSUMER',Path('/Users/example/video_auto/shadowbot_chatgpt.py'))
         legacy_patch.start();self.addCleanup(legacy_patch.stop)
         super().setUp()
 

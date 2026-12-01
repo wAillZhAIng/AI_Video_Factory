@@ -15,6 +15,7 @@ dist/
 .env
 .env.*
 !.env.example
+api.txt
 config.yaml
 *.local.json
 *.local.yaml
@@ -34,3 +35,5 @@ cutout/build/runtime/
 cutout/models/*.onnx
 cutout/benchmarks/*.mp4
 cutout/benchmarks/*.mov
+
+faceswap/models/

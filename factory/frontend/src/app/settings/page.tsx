@@ -12,6 +12,7 @@ import { FactoryGuard, Field, PageHeading, Panel } from "@/components/factory-ui
 import { useNotice } from "@/components/providers";
 import { API_URL, request, useFactory, useAppMode } from "@/lib/api";
 import { ProductionReadinessPanel } from "@/components/production-ui";
+import { FaceSwapControls } from "@/components/faceswap-controls";
 import type { Settings,ProductionPolicy } from "@/lib/types";
 
 const settingsSchema = z.object({
@@ -71,6 +72,7 @@ export default function SettingsPage() {
           <p className="mt-5 text-[11px] leading-6 text-muted-foreground">当前模式：{mode.data?.app_mode || "UNKNOWN"}。这里的模拟设置不改变真实生产规则。TikTok Publishing 始终为 MOCK。</p>
           <div className="mt-6 flex flex-wrap items-center justify-between gap-4 border-t pt-5"><div><p className="text-xs font-medium">恢复示例数据</p><p className="mt-2 text-[10px] text-muted-foreground">真实生产模式禁止重置，以保留任务与失败历史。</p></div><Button variant="outline" disabled={mode.data?.app_mode!=="mock"} title="仅独立 Mock 模式可用" onClick={() => setResetOpen(true)}><RotateCcw size={14} />重置 Mock 数据</Button></div>
         </Panel>}
+        {mode.data?.app_mode==="integration"&&<FaceSwapControls/>}
         <Panel title="密钥与授权边界" action={<ShieldCheck size={17} />}>
           <p className="text-xs leading-7">真实 Provider 读取现有项目的环境配置。此界面不收集 API Key、密码、Cookie 或 Access Token；账号只保存 Secret Store / Environment Variable 的引用。</p>
           <p className="mt-4 border-t pt-4 font-mono text-[10px] text-muted-foreground">PublishingAccount → secret_ref → Environment / Secret Store</p>

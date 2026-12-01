@@ -9,7 +9,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 
-NODE = shutil.which('node') or '/Users/xiaoyao/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node'
+NODE = shutil.which('node') or '/usr/local/bin/node'
 from unittest.mock import Mock, patch
 
 from app.integrations import factory_shadowbot_chatgpt as desktop

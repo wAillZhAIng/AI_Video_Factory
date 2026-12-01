@@ -324,7 +324,7 @@ class ProbeRenewalTests(unittest.TestCase):
 
     def actual_legacy_next_request(self):
         import importlib.util
-        path=Path('/Users/xiaoyao/video_auto/shadowbot_chatgpt.py')
+        path=Path('/Users/example/video_auto/shadowbot_chatgpt.py')
         if not path.is_file(): self.skipTest('installed legacy consumer unavailable')
         spec=importlib.util.spec_from_file_location('probe_test_legacy_consumer',path)
         module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)

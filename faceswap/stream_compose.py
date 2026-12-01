@@ -1,0 +1,533 @@
+"""Scheme A engine: one-time RGB foreground analysis cache + streaming face-swap & straight-alpha overlay."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from fractions import Fraction
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from analyzer import analyze  # noqa: E402
+from config import load_config  # noqa: E402
+from core import (  # noqa: E402
+    Attributes,
+    Detector,
+    Embedder,
+    Enhancer,
+    Occluder,
+    RegionParser,
+    Swapper,
+    box_mask,
+    fade_by_angle,
+    fade_by_visibility,
+    iou,
+    lab_match,
+)
+from face_synthesizer import synthesize  # noqa: E402
+from models import missing  # noqa: E402
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _analysis_cache_key(rgb_sha256: str, config: dict, stride: int) -> str:
+    payload = {
+        "v": 1,
+        "rgb_sha256": rgb_sha256,
+        "stride": stride,
+        "multi_host_mode": config["multi_host_mode"],
+        "reference_similarity": float(config["reference_similarity"]),
+        "cluster_similarity": float(config["cluster_similarity"]),
+        "yaw_fade_start_deg": float(config["yaw_fade_start_deg"]),
+        "yaw_fade_end_deg": float(config["yaw_fade_end_deg"]),
+        "occlusion_full_visible": float(config["occlusion_full_visible"]),
+        "occlusion_skip_visible": float(config["occlusion_skip_visible"]),
+        "mask_blur": float(config["mask_blur"]),
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:24]
+
+
+def _ffmpeg_reader(path: Path, width: int, height: int, *, pix_fmt: str, vf: str | None = None, ffmpeg: str = "ffmpeg"):
+    cmd = [str(ffmpeg), "-hide_banner", "-loglevel", "error", "-i", str(path)]
+    if vf:
+        cmd.extend(["-vf", vf])
+    cmd.extend(["-f", "rawvideo", "-pix_fmt", pix_fmt, "-"])
+    return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+
+def _read_exact(stream, size: int) -> bytes | None:
+    chunks = []
+    remaining = size
+    while remaining > 0:
+        part = stream.read(remaining)
+        if not part:
+            return None if not chunks else b"".join(chunks)
+        chunks.append(part)
+        remaining -= len(part)
+    return b"".join(chunks)
+
+
+def ensure_analysis_cache(
+    rgb_path: Path,
+    rgb_sha256: str,
+    frame_count: int,
+    width: int,
+    height: int,
+    fps_value: float,
+    config: dict,
+    cache_root: Path,
+    *,
+    ffmpeg: str = "ffmpeg",
+) -> tuple[dict, dict[str, np.ndarray], bool]:
+    stride = max(1, int(config.get("frame_stride_60fps", 2))) if fps_value >= 50.0 else 1
+    key = _analysis_cache_key(rgb_sha256, config, stride)
+    cache_dir = cache_root / key
+    meta_path = cache_dir / "analysis_meta.json"
+    npz_path = cache_dir / "analysis_frames.npz"
+    if meta_path.is_file() and npz_path.is_file():
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if (meta.get("rgb_sha256") == rgb_sha256 and meta.get("frame_count") == frame_count
+                and meta.get("width") == width and meta.get("height") == height):
+            with np.load(str(npz_path)) as loaded:
+                arrays = {name: loaded[name] for name in loaded.files}
+            return meta, arrays, True
+
+    cache_root.mkdir(parents=True, exist_ok=True)
+    detector, embedder, attributes = Detector(config), Embedder(config), Attributes(config)
+    occluder, parser = Occluder(config), RegionParser(config)
+    analysis = analyze(str(rgb_path), config, detector, embedder, attributes)
+
+    refs = [analysis["reference_embedding"].astype(np.float32)]
+    second = analysis.get("second")
+    if second is not None:
+        refs.append(second["embedding"].astype(np.float32))
+    num_targets = len(refs)
+    num_keyframes = (frame_count + stride - 1) // stride
+
+    has_face = np.zeros((num_keyframes, num_targets), dtype=bool)
+    kps_arr = np.zeros((num_keyframes, num_targets, 5, 2), dtype=np.float32)
+    inv_mat_arr = np.zeros((num_keyframes, num_targets, 2, 3), dtype=np.float32)
+    weight_arr = np.zeros((num_keyframes, num_targets), dtype=np.float32)
+    base_mask_arr = np.zeros((num_keyframes, num_targets, 256, 256), dtype=np.uint8)
+    occluded_arr = np.zeros((num_keyframes, num_targets), dtype=np.uint8)
+    profile_arr = np.zeros((num_keyframes, num_targets), dtype=np.uint8)
+
+    inner = box_mask(256, float(config["mask_blur"]))
+    frame_bytes = width * height * 3
+    proc = _ffmpeg_reader(rgb_path, width, height, pix_fmt="bgr24", ffmpeg=ffmpeg)
+    last_boxes: dict[int, np.ndarray] = {}
+    smoothed: dict[int, np.ndarray] = {}
+    dummy_emb = np.zeros((1, 512), dtype=np.float32)
+    dummy_emb[0, 0] = 1.0
+
+    # We compute the exact affine crop geometry without running Swapper inference here.
+    from core import warp_face  # noqa: E402
+
+    frames_read = 0
+    try:
+        for i in range(frame_count):
+            raw = _read_exact(proc.stdout, frame_bytes)
+            if raw is None or len(raw) != frame_bytes:
+                raise RuntimeError(f"FACESWAP_RGB_SHORT_READ:{i}/{frame_count}")
+            frames_read += 1
+            if i % stride != 0:
+                continue
+            k_idx = i // stride
+            frame = np.frombuffer(raw, dtype=np.uint8).reshape((height, width, 3))
+            faces = detector(frame) or []
+            for t_idx, reference in enumerate(refs):
+                chosen, best = None, float(config["reference_similarity"])
+                for face in faces:
+                    face.embedding = face.embedding if face.embedding is not None else embedder(frame, face.kps)
+                    sim = float(np.dot(face.embedding, reference))
+                    if sim >= best:
+                        chosen, best = face, sim
+                if chosen is None and t_idx in last_boxes:
+                    for face in faces:
+                        if iou(face.bbox, last_boxes[t_idx]) > 0.45:
+                            face.embedding = face.embedding if face.embedding is not None else embedder(frame, face.kps)
+                            if float(np.dot(face.embedding, reference)) >= 0.22:
+                                chosen = face
+                                break
+                if chosen is None:
+                    continue
+                last_boxes[t_idx] = chosen.bbox
+                prev = smoothed.get(t_idx)
+                if prev is not None and np.abs(prev - chosen.kps).mean() < 6:
+                    chosen.kps = (prev * 0.35 + chosen.kps * 0.65).astype(np.float32)
+                smoothed[t_idx] = chosen.kps.copy()
+
+                crop, matrix = warp_face(frame, chosen.kps, "arcface_128", 256)
+                occlusion = occluder(crop)
+                region = cv2.GaussianBlur(parser(crop), (15, 15), 0)
+                base = np.clip(inner * region * occlusion, 0, 1)
+                footprint = float((inner * region).sum()) or 1.0
+                visible = float(base.sum()) / footprint
+                w_angle = fade_by_angle(chosen.yaw, float(config["yaw_fade_start_deg"]), float(config["yaw_fade_end_deg"]))
+                w_vis = fade_by_visibility(visible, float(config["occlusion_full_visible"]), float(config["occlusion_skip_visible"]))
+                w = w_angle * w_vis
+                if w < 1.0:
+                    if chosen.yaw > float(config["yaw_fade_start_deg"]):
+                        profile_arr[k_idx, t_idx] = 1
+                    else:
+                        occluded_arr[k_idx, t_idx] = 1
+                if w <= 0.0:
+                    continue
+                has_face[k_idx, t_idx] = True
+                kps_arr[k_idx, t_idx] = chosen.kps
+                inv_mat_arr[k_idx, t_idx] = cv2.invertAffineTransform(matrix).astype(np.float32)
+                weight_arr[k_idx, t_idx] = float(w)
+                base_mask_arr[k_idx, t_idx] = np.clip(np.rint(base * 255.0), 0, 255).astype(np.uint8)
+    finally:
+        if proc.stdout:
+            proc.stdout.close()
+        err = proc.stderr.read().decode(errors="replace") if proc.stderr else ""
+        if proc.wait():
+            raise RuntimeError("FACESWAP_RGB_DECODE_FAILED:" + err[-400:])
+    if frames_read != frame_count:
+        raise RuntimeError(f"FACESWAP_RGB_FRAME_MISMATCH:{frames_read}/{frame_count}")
+
+    meta = {
+        "schema": "faceswap.analysis_cache.v1",
+        "cache_key": key,
+        "rgb_sha256": rgb_sha256,
+        "frame_count": frame_count,
+        "num_keyframes": num_keyframes,
+        "stride": stride,
+        "width": width,
+        "height": height,
+        "gender": analysis["gender"],
+        "age_bucket": analysis["age_bucket"],
+        "age_group": analysis["age_group"],
+        "multi_host_detected": analysis["multi_host_detected"],
+        "cluster_count": analysis["cluster_count"],
+        "second_gender": second["gender"] if second else None,
+        "second_age_group": second["age_group"] if second else None,
+    }
+    arrays = {
+        "refs": np.stack(refs).astype(np.float32),
+        "has_face": has_face,
+        "kps": kps_arr,
+        "inv_matrix": inv_mat_arr,
+        "weight": weight_arr,
+        "base_mask_u8": base_mask_arr,
+        "occluded": occluded_arr,
+        "profile": profile_arr,
+    }
+
+    with tempfile.TemporaryDirectory(prefix="." + key + ".", dir=cache_root) as staging:
+        sdir = Path(staging)
+        np.savez(str(sdir / "analysis_frames.npz"), **arrays)
+        (sdir / "analysis_meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        if cache_dir.exists():
+            shutil.rmtree(cache_dir, ignore_errors=True)
+        sdir.rename(cache_dir)
+    return meta, arrays, False
+
+
+def resolve_target_faces(request: dict, meta: dict, refs: np.ndarray, config: dict, work_dir: Path) -> list[dict]:
+    plan = request["face_plan"]
+    mode = plan["mode"]
+    out_face_png = work_dir / "target_face.png"
+    out_face_npy = work_dir / "target_embedding.npy"
+
+    if mode == "library":
+        face_path = Path(plan["face_path"]).resolve(strict=True)
+        emb_path = Path(plan["embedding_path"]).resolve(strict=True)
+        if _sha256_file(face_path) != plan["face_sha256"] or _sha256_file(emb_path) != plan["embedding_sha256"]:
+            raise RuntimeError("FACE_LIBRARY_HASH_MISMATCH")
+        emb = np.load(str(emb_path)).astype(np.float32).reshape(-1)
+        emb = emb / (np.linalg.norm(emb) or 1.0)
+        shutil.copyfile(face_path, out_face_png)
+        np.save(str(out_face_npy), emb)
+        resolved = [{"role": "primary", "face_source": "library", "face_id": plan["face_id"],
+                     "face_name": plan.get("face_name") or plan["face_id"],
+                     "embedding": emb, "path": str(out_face_png), "sha256": _sha256_file(out_face_png)}]
+        if len(refs) > 1:
+            resolved.append({**resolved[0], "role": "second"})
+        return resolved
+
+    # mode == "auto_new": generate fresh unique face(s), never reusing the Face Library.
+    detector, embedder, attributes = Detector(config), Embedder(config), Attributes(config)
+    exclude = []
+    for item in plan.get("exclude_embedding_paths") or []:
+        p = Path(item)
+        if p.is_file():
+            exclude.append(np.load(str(p)).astype(np.float32).reshape(-1))
+    tmp = Path(tempfile.mkdtemp(prefix="auto-face-"))
+    try:
+        base_seed = int(plan["seed"])
+        country = str(plan.get("country") or request.get("country") or "")
+        style_prompt = str(plan.get("style_prompt") or "")
+        specs = [("primary", meta["gender"], meta["age_group"], refs[0], base_seed)]
+        if len(refs) > 1 and meta.get("second_gender"):
+            specs.append(("second", meta["second_gender"], meta.get("second_age_group") or meta["age_group"], refs[1], base_seed + 1009))
+        resolved = []
+        for idx, (role, gender, grp, host_emb, s_val) in enumerate(specs):
+            gen = synthesize(
+                config, country, gender, grp, s_val, tmp / role,
+                detector, embedder, attributes,
+                host_embedding=host_emb, exclude_embeddings=exclude, style_prompt=style_prompt,
+            )
+            exclude.append(gen["embedding"])
+            if idx == 0:
+                shutil.copyfile(gen["path"], out_face_png)
+                np.save(str(out_face_npy), gen["embedding"])
+                face_sha = _sha256_file(out_face_png)
+                face_saved_path = str(out_face_png)
+            else:
+                sec_path = work_dir / "target_face_second.png"
+                shutil.copyfile(gen["path"], sec_path)
+                face_sha = _sha256_file(sec_path)
+                face_saved_path = str(sec_path)
+            resolved.append({
+                "role": role, "face_source": "auto_new", "face_id": None, "face_name": None,
+                "gender": gender, "age_group": grp, "seed": gen["seed"], "attempts": gen["attempts"],
+                "prompt": gen["prompt"], "max_similarity": gen["max_similarity"],
+                "embedding": gen["embedding"], "path": face_saved_path, "sha256": face_sha,
+            })
+        return resolved
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _prepare_background(path: Path, width: int, height: int) -> np.ndarray:
+    bg = cv2.imread(str(path), cv2.IMREAD_COLOR)
+    if bg is None or bg.size == 0:
+        raise RuntimeError("FACESWAP_BACKGROUND_UNREADABLE")
+    bh, bw = bg.shape[:2]
+    scale = max(width / float(bw), height / float(bh))
+    nw = max(width, int(round(bw * scale)))
+    nh = max(height, int(round(bh * scale)))
+    resized = cv2.resize(bg, (nw, nh), interpolation=cv2.INTER_LANCZOS4)
+    x0 = max(0, (nw - width) // 2)
+    y0 = max(0, (nh - height) // 2)
+    return np.ascontiguousarray(resized[y0:y0 + height, x0:x0 + width])
+
+
+def render_swapped_background(request: dict, config: dict) -> dict:
+    started = time.monotonic()
+    rgb_path = Path(request["rgb_path"]).resolve(strict=True)
+    alpha_path = Path(request["alpha_path"]).resolve(strict=True)
+    bg_path = Path(request["background_path"]).resolve(strict=True)
+    output_path = Path(request["output_path"]).resolve()
+    work_dir = Path(request["work_dir"]).resolve()
+    cache_root = Path(request["cache_root"]).resolve()
+    work_dir.mkdir(parents=True, exist_ok=True)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    source_width = int(request["source_width"])
+    source_height = int(request["source_height"])
+    width = int(request["width"])
+    height = int(request["height"])
+    frame_count = int(request["frame_count"])
+    rate = Fraction(str(request["fps_rational"]))
+    crf = int(request.get("crf", config.get("crf", 18)))
+
+    meta, arrays, cache_hit = ensure_analysis_cache(
+        rgb_path, request["rgb_sha256"], frame_count,
+        source_width, source_height, float(rate), config, cache_root,
+    )
+    targets = resolve_target_faces(request, meta, arrays["refs"], config, work_dir)
+    embeddings = [t["embedding"] for t in targets]
+
+    bg_bgr = _prepare_background(bg_path, source_width, source_height)
+    bg_u16 = bg_bgr.astype(np.uint16)
+
+    swapper = Swapper(config)
+    enhancer = Enhancer(config) if config.get("enhancer_enabled") else None
+    enhancer_blend = float(config.get("enhancer_blend", 0.55))
+    color_strength = float(config.get("color_match_strength", 0.65))
+
+    from core import warp_face  # noqa: E402
+
+    stride = int(meta["stride"])
+    has_face = arrays["has_face"]
+    kps_arr = arrays["kps"]
+    inv_mat_arr = arrays["inv_matrix"]
+    weight_arr = arrays["weight"]
+    base_mask_arr = arrays["base_mask_u8"]
+    occluded_arr = arrays["occluded"]
+    profile_arr = arrays["profile"]
+
+    rgb_proc = _ffmpeg_reader(rgb_path, source_width, source_height, pix_fmt="bgr24")
+    alpha_proc = _ffmpeg_reader(
+        alpha_path, source_width, source_height,
+        pix_fmt="gray", vf="scale=in_range=full:out_range=full,format=gray",
+    )
+    rate_text = f"{rate.numerator}/{rate.denominator}"
+    enc_cmd = [
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{width}x{height}", "-r", rate_text, "-i", "-",
+        "-an", "-frames:v", str(frame_count), "-fps_mode", "passthrough",
+        "-enc_time_base", f"{rate.denominator}/{rate.numerator}",
+        "-video_track_timescale", str(rate.numerator),
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf),
+        "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(output_path),
+    ]
+    enc_proc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    rgb_bytes = source_width * source_height * 3
+    alpha_bytes = source_width * source_height
+    stats = {"total": frame_count, "swapped": 0, "occluded_faded": 0, "profile_faded": 0, "no_match": 0}
+    last_patches: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    resize_out = (source_width, source_height) != (width, height)
+
+    try:
+        for i in range(frame_count):
+            raw_rgb = _read_exact(rgb_proc.stdout, rgb_bytes)
+            raw_alpha = _read_exact(alpha_proc.stdout, alpha_bytes)
+            if raw_rgb is None or len(raw_rgb) != rgb_bytes:
+                raise RuntimeError(f"FACESWAP_COMPOSE_RGB_SHORT_READ:{i}/{frame_count}")
+            if raw_alpha is None or len(raw_alpha) != alpha_bytes:
+                raise RuntimeError(f"FACESWAP_COMPOSE_ALPHA_SHORT_READ:{i}/{frame_count}")
+
+            fg = np.frombuffer(raw_rgb, dtype=np.uint8).reshape((source_height, source_width, 3)).copy()
+            alpha = np.frombuffer(raw_alpha, dtype=np.uint8).reshape((source_height, source_width))
+
+            k_idx = i // stride
+            is_keyframe = (i % stride == 0)
+            frame_swapped = False
+            if is_keyframe:
+                last_patches.clear()
+                for t_idx, target_emb in enumerate(embeddings):
+                    if not has_face[k_idx, t_idx]:
+                        stats["no_match"] += 1
+                        continue
+                    if occluded_arr[k_idx, t_idx]:
+                        stats["occluded_faded"] += 1
+                    elif profile_arr[k_idx, t_idx]:
+                        stats["profile_faded"] += 1
+                    kps = kps_arr[k_idx, t_idx]
+                    inv_m = inv_mat_arr[k_idx, t_idx]
+                    w = float(weight_arr[k_idx, t_idx])
+                    base = base_mask_arr[k_idx, t_idx].astype(np.float32) / 255.0
+
+                    crop, swapped, _, _ = swapper(fg, kps, target_emb)
+                    swapped = lab_match(swapped, crop, base, strength=color_strength)
+                    mask = cv2.warpAffine(base * w, inv_m, (source_width, source_height), flags=cv2.INTER_LINEAR)
+                    patch = cv2.warpAffine(swapped, inv_m, (source_width, source_height), flags=cv2.INTER_LINEAR)
+                    m3 = mask[..., None]
+                    fg = np.clip(fg * (1.0 - m3) + patch * m3, 0, 255).astype(np.uint8)
+                    if enhancer is not None and mask.max() > 0:
+                        ref_crop, enhanced, e_matrix = enhancer(fg, kps)
+                        mixed = cv2.addWeighted(ref_crop, 1.0 - enhancer_blend, enhanced, enhancer_blend, 0)
+                        back = cv2.warpAffine(mixed, cv2.invertAffineTransform(e_matrix), (source_width, source_height), flags=cv2.INTER_LINEAR)
+                        fg = np.clip(fg * (1.0 - m3) + back * m3, 0, 255).astype(np.uint8)
+                    last_patches[t_idx] = (patch, m3)
+                    frame_swapped = True
+            else:
+                for t_idx in range(len(embeddings)):
+                    cached_patch = last_patches.get(t_idx)
+                    if cached_patch is None:
+                        stats["no_match"] += 1
+                        continue
+                    patch, m3 = cached_patch
+                    fg = np.clip(fg * (1.0 - m3) + patch * m3, 0, 255).astype(np.uint8)
+                    frame_swapped = True
+
+            if frame_swapped:
+                stats["swapped"] += 1
+
+            a3 = alpha[..., None].astype(np.uint16)
+            comp = ((bg_u16 * (255 - a3) + fg.astype(np.uint16) * a3 + 127) // 255).astype(np.uint8)
+            if resize_out:
+                comp = cv2.resize(comp, (width, height), interpolation=cv2.INTER_LANCZOS4)
+            enc_proc.stdin.write(np.ascontiguousarray(comp).tobytes())
+    finally:
+        for p in (rgb_proc, alpha_proc):
+            if p.stdout:
+                p.stdout.close()
+            if p.stderr:
+                p.stderr.read()
+            p.wait()
+        if enc_proc.stdin:
+            enc_proc.stdin.close()
+        enc_err = enc_proc.stderr.read().decode(errors="replace") if enc_proc.stderr else ""
+        if enc_proc.wait():
+            raise RuntimeError("FACESWAP_COMPOSE_ENCODE_FAILED:" + enc_err[-800:])
+
+    coverage = round(stats["swapped"] / max(1, frame_count), 4)
+    primary_target = targets[0]
+    receipt = {
+        "schema": "faceswap.stream_compose.v1",
+        "status": "READY",
+        "task_id": request.get("task_id"),
+        "prompt_id": request.get("prompt_id"),
+        "ordinal": request.get("ordinal"),
+        "analysis_cache_key": meta["cache_key"],
+        "analysis_cache_hit": cache_hit,
+        "face_source": primary_target["face_source"],
+        "face_id": primary_target.get("face_id"),
+        "face_name": primary_target.get("face_name"),
+        "target_face_path": primary_target["path"],
+        "target_face_sha256": primary_target["sha256"],
+        "target_embedding_path": str(work_dir / "target_embedding.npy") if (work_dir / "target_embedding.npy").is_file() else None,
+        "detected_gender": meta["gender"],
+        "detected_age_bucket": meta["age_bucket"],
+        "multi_host_detected": meta["multi_host_detected"],
+        "swap_coverage_ratio": coverage,
+        "stats": stats,
+        "faces": [{k: v for k, v in t.items() if k != "embedding"} for t in targets],
+        "config": {
+            "swapper_model": config["swapper_model"],
+            "swap_passes": int(config["swap_passes"]),
+            "enhancer_enabled": bool(config["enhancer_enabled"]),
+            "enhancer_blend": float(config["enhancer_blend"]),
+            "frame_stride": stride,
+            "color_match_strength": color_strength,
+            "max_host_similarity": float(config["max_host_similarity"]),
+        },
+        "elapsed_s": round(time.monotonic() - started, 1),
+    }
+    receipt_path = work_dir / "faceswap_receipt.json"
+    receipt_path.write_text(json.dumps(receipt, ensure_ascii=False, indent=2), encoding="utf-8")
+    receipt["receipt_path"] = str(receipt_path)
+    receipt["receipt_sha256"] = _sha256_file(receipt_path)
+    return receipt
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--request", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    request = json.loads(args.request.read_text(encoding="utf-8"))
+    try:
+        config = load_config(overrides=request.get("overrides"))
+        if not config["enabled"]:
+            raise RuntimeError("FACESWAP_DISABLED")
+        absent = missing(config)
+        if absent:
+            raise RuntimeError("FACESWAP_MODELS_MISSING:" + ",".join(absent))
+        receipt = render_swapped_background(request, config)
+    except Exception as exc:
+        receipt = {
+            "schema": "faceswap.stream_compose.v1",
+            "status": "FAILED",
+            "error_code": str(exc).split(":", 1)[0] or type(exc).__name__,
+            "message": str(exc)[:800],
+            "task_id": request.get("task_id"),
+        }
+    args.output.write_text(json.dumps(receipt, ensure_ascii=False, indent=2), encoding="utf-8")
+    return 0 if receipt.get("status") == "READY" else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -184,7 +184,7 @@ class ShadowbotDownloadTests(unittest.TestCase):
         self.job = self.root / "job"
         self.job.mkdir()
         self.request = {"action": "download_probe", "identity": "ab" * 32,
-                        "execution_id": "cd" * 16, "chatgpt_url": "https://chatgpt.com/c/6ac458cf-cc34-83ea-b98c-7aa5aac937a7",
+                        "execution_id": "cd" * 16, "chatgpt_url": "https://chatgpt.com/c/00000000-0000-0000-0000-000000000001",
                         "browser_download_dir": str(self.browser), "download_dir": str(self.job),
                         "response_path": str(self.job / "rpa_response.json"), "download_timeout_s": 6}
         self.page = Mock()
@@ -336,19 +336,19 @@ class ShadowbotDownloadTests(unittest.TestCase):
         self.assertEqual(response["image_sha256"], result["image_sha256"])
 
 class FixedChatTests(unittest.TestCase):
-    url = "https://chatgpt.com/c/6ac458cf-cc34-83ea-b98c-7aa5aac937a7"
+    url = "https://chatgpt.com/c/00000000-0000-0000-0000-000000000001"
 
     def test_only_fixed_conversation_url_is_allowed(self):
         self.assertEqual(fixed_chat_url(self.url + "/"), self.url)
         for value in ("https://chatgpt.com/", "https://chatgpt.com", "https://chatgpt.com/c/unknown",
-                      "https://example.com/c/6ac458cf-cc34-83ea-b98c-7aa5aac937a7",
+                      "https://example.com/c/00000000-0000-0000-0000-000000000001",
                       self.url + "?new=true", self.url + "#draft", self.url.replace("https:", "http:")):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "fixed_chat_required"):
                 fixed_chat_url(value)
 
     def test_redirect_to_other_conversation_stops_before_input(self):
         page = Mock()
-        page.get_url.return_value = self.url.replace("6ac458cf", "6ac4562f")
+        page.get_url.return_value = self.url.replace("000000000001", "000000000002")
         with self.assertRaisesRegex(RuntimeError, "fixed_chat_mismatch"):
             check_conversation(page, {"chatgpt_url": self.url})
         page.find_by_css.assert_not_called()

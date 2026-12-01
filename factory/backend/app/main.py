@@ -23,6 +23,7 @@ from app.schemas import (
 from app.storage import StoragePaths
 from app.service import FactoryService
 from app.integrations.collector_service import CollectorService
+from app.integrations.faceswap_service import FaceSwapService, create_faceswap_router
 from app.integrations.collector_board import create_collector_board_router
 from app.integrations.input_routes import create_input_router
 from app.integrations.production_routes import create_production_router
@@ -67,6 +68,10 @@ def create_app(config: Settings | None = None, collector_adapter=None) -> FastAP
     # not imported, constructed or registered in any application mode.
     local_cutout = vision = ai_cutout = ai_source_admission = None
     review_intake = VideoFusionSourceQueue(production, videofusion_runtime) if videofusion_runtime.enabled else None
+    faceswap = FaceSwapService(repository, config)
+    production.faceswap = faceswap
+    if review_intake:
+        collector.auto_handoff = review_intake.start_from_asset
     review = RealReviewService(production, intake=review_intake)
     publishing_router = create_publishing_router(repository, load_publishing_config())
     publishing_router.service.adapter = ExistingHubBrowserAdapter(publishing_router.service.config)
@@ -205,6 +210,7 @@ def create_app(config: Settings | None = None, collector_adapter=None) -> FastAP
     app.include_router(create_videofusion_collection_router(videofusion_runtime))
     if review_intake:
         app.include_router(create_videofusion_source_queue_router(review_intake))
+    app.include_router(create_faceswap_router(faceswap))
     if input_router:
         app.include_router(input_router)
         app.include_router(create_collector_board_router(repository))

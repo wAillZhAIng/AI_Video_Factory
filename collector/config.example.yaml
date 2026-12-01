@@ -47,7 +47,7 @@ vidbee_wait_for_completion: true
 vidbee_wait_timeout_s: 900
 vidbee_poll_interval_s: 5
 # VidBee 不会给出“已无 TikTok 水印”的可验证证明；开启时未知水印状态只能进入人工复核，绝不伪造 accepted。
-vidbee_require_watermark_review: true
+vidbee_require_watermark_review: false
 # 以下授权原始链接模式保留为手动替代方案；只有将 download_strategy 改回 authorized_original_only 时才会使用。
 authorized_originals_enabled: false
 authorized_originals_manifest_path: authorized_source_downloader/authorized_sources.csv
@@ -86,7 +86,7 @@ accepted_ai_origin: likely_real
 accepted_cutout_suitability: pass
 # 当前规则仅记录抠像适用性；如需把它作为入选条件，请打开此开关。
 accepted_require_cutout_suitability: false
-manual_review_on_uncertain: true
+manual_review_on_uncertain: false
 resume_on_config_change: true
 resume_retry_reasons: processing_error,analysis_error,metrics_not_found,reference_image_read_error,product_reference_uncertain,download_quality_below_minimum
 # 每次脚本结束后清理可再生缓存；国家归档硬链接和原始下载保留，rejected 的预览/分析缓存仍会清理。

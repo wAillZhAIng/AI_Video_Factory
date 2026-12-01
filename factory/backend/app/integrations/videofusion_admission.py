@@ -52,17 +52,26 @@ def _checked_file(value, root, extensions, limit):
 
 def _copy_checked(source, target, expected, limit):
     digest, written = hashlib.sha256(), 0
-    with source.open("rb") as reader, target.open("xb") as writer:
+    with source.open("rb") as reader:
         for chunk in iter(lambda: reader.read(1024 * 1024), b""):
             written += len(chunk)
             if written > limit:
                 raise ValueError("VIDEO_FUSION_MEDIA_TOO_LARGE")
             digest.update(chunk)
-            writer.write(chunk)
-        writer.flush()
-        os.fsync(writer.fileno())
     if written == 0 or digest.hexdigest() != expected:
         raise ValueError("VIDEO_FUSION_MEDIA_HASH_MISMATCH")
+    if target.exists() or target.is_symlink():
+        raise FileExistsError(str(target))
+    if not source.is_symlink():
+        try:
+            os.link(source, target)
+            return
+        except OSError:
+            pass
+    with source.open("rb") as reader, target.open("xb") as writer:
+        shutil.copyfileobj(reader, writer, length=1024 * 1024)
+        writer.flush()
+        os.fsync(writer.fileno())
 
 
 class VideoFusionAdmission:

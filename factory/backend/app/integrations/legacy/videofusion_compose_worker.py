@@ -18,6 +18,7 @@ if __package__:
     from app.integrations.media_contract import (command, composition_mother_identity, decode_verify, paired_verify, probe,
                                                  verify_composition_audio, verify_composition_timeline)
     from app.integrations.factory_background_composition import render_background
+    from app.integrations.file_lock import lock_file
 else:
     # This worker is intentionally executable as a script by the Factory
     # adapter. Add Factory's backend root before importing the neutral media
@@ -27,6 +28,7 @@ else:
     from app.integrations.media_contract import (command, composition_mother_identity, decode_verify, paired_verify, probe,
                                                  verify_composition_audio, verify_composition_timeline)
     from app.integrations.factory_background_composition import render_background
+    from app.integrations.file_lock import lock_file
 
 RENDERER = Path(__file__).resolve().parents[1] / "factory_background_composition.py"
 MEDIA_CONTRACT = Path(__file__).resolve().parents[1] / "media_contract.py"
@@ -178,6 +180,89 @@ def mux_audio(visual, rgb, original, media, output):
     return validation
 
 
+def _faceswap_identity_part(faceswap_cfg):
+    if not isinstance(faceswap_cfg, dict) or not faceswap_cfg.get("enabled"):
+        return {"enabled": False}
+    plan = faceswap_cfg.get("face_plan") or {}
+    return {
+        "enabled": True,
+        "generation": faceswap_cfg.get("generation", 1),
+        "mode": plan.get("mode"),
+        "selection_version": plan.get("selection_version"),
+        "face_id": plan.get("face_id"),
+        "face_sha256": plan.get("face_sha256"),
+        "seed": plan.get("seed"),
+        "settings": faceswap_cfg.get("settings"),
+    }
+
+
+def _render_with_faceswap(faceswap_cfg, *, rgb, alpha, background, rgb_sha256, alpha_sha256, bg_sha256,
+                          output, work, root, width, height, source_width, source_height,
+                          fps, frame_count, crf, context):
+    python_path = Path(faceswap_cfg["python_path"]).resolve(strict=True)
+    script_path = Path(faceswap_cfg["script_path"]).resolve(strict=True)
+    lock_path = Path(faceswap_cfg["lock_path"]).resolve()
+    req_path = work / "faceswap_stream_request.json"
+    out_path = work / "faceswap_stream_result.json"
+    req_payload = {
+        "task_id": context["task_id"],
+        "prompt_id": (context.get("job") or {}).get("id"),
+        "ordinal": (context.get("job") or {}).get("ordinal"),
+        "country": context.get("country") or "",
+        "rgb_path": str(rgb),
+        "rgb_sha256": rgb_sha256,
+        "alpha_path": str(alpha),
+        "alpha_sha256": alpha_sha256,
+        "background_path": str(background),
+        "background_sha256": bg_sha256,
+        "output_path": str(output),
+        "work_dir": str(work),
+        "cache_root": str(faceswap_cfg["cache_root"]),
+        "width": width,
+        "height": height,
+        "source_width": source_width,
+        "source_height": source_height,
+        "fps_rational": fps,
+        "frame_count": frame_count,
+        "crf": crf,
+        "overrides": faceswap_cfg.get("settings") or {},
+        "face_plan": faceswap_cfg["face_plan"],
+    }
+    write_json(req_path, req_payload)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a") as lock:
+        lock_file(lock)
+        proc = subprocess.run(
+            [str(python_path), "-B", str(script_path), "--request", str(req_path), "--output", str(out_path)],
+            cwd=str(script_path.parent),
+            capture_output=True,
+            text=True,
+        )
+    if not out_path.is_file():
+        raise RuntimeError("FACESWAP_STREAM_COMPOSE_NO_OUTPUT:" + (proc.stderr or proc.stdout)[-600:])
+    receipt = json.loads(out_path.read_text(encoding="utf-8"))
+    if receipt.get("status") != "READY":
+        raise RuntimeError(f"{receipt.get('error_code', 'FACESWAP_STREAM_COMPOSE_FAILED')}: {receipt.get('message', '')}")
+    # Rewrite path references to final composition directory ``root`` so they stay valid after work.rename(root).
+    if receipt.get("target_face_path"):
+        receipt["target_face_path"] = str(root / Path(receipt["target_face_path"]).name)
+    if receipt.get("target_embedding_path"):
+        receipt["target_embedding_path"] = str(root / Path(receipt["target_embedding_path"]).name)
+    if receipt.get("receipt_path"):
+        receipt["receipt_path"] = str(root / Path(receipt["receipt_path"]).name)
+    for face_item in receipt.get("faces") or []:
+        if face_item.get("path"):
+            face_item["path"] = str(root / Path(face_item["path"]).name)
+    return {
+        "engine": "faceswap.stream_compose.v1",
+        "fps_rational": fps,
+        "frame_count": frame_count,
+        "width": width,
+        "height": height,
+        "faceswap_receipt": receipt,
+    }
+
+
 def compose(context, directory, storage, config):
     person, background = context["person_asset"], context["background_asset"]
     reference = person["legacy_reference"]
@@ -203,9 +288,12 @@ def compose(context, directory, storage, config):
         paired_verify(rgb, alpha, media)
     settings = compose_settings(config)
     fingerprint = implementation_fingerprint()
+    faceswap_cfg = context.get("faceswap") or {}
+    faceswap_identity = _faceswap_identity_part(faceswap_cfg)
     identity = hashlib.sha256(json.dumps({"task_id": context["task_id"], "context_id": context["context_id"],
         "person_asset_id": person["id"], "background_asset_id": background["id"], "job": context.get("job"),
-        "inputs": [sha for _, sha in files], "settings": settings, "implementation": fingerprint},
+        "inputs": [sha for _, sha in files], "settings": settings, "implementation": fingerprint,
+        "faceswap": faceswap_identity},
         sort_keys=True).encode()).hexdigest()
     root = directory / "compositions" / identity
     if root.exists():
@@ -224,10 +312,23 @@ def compose(context, directory, storage, config):
         work = Path(staging)
         output = work / "Composite.mp4"
         visual = work / "Visual.mp4" if media["audio"] else output
-        emit(context, "compose", "VideoFusion Studio 正在叠加人像与背景", progress=20)
-        render = render_background(rgb=rgb, alpha=alpha, background=still, output=visual, width=width, height=height,
-            fps=media["fps_rational"], frame_count=media["frame_count"], source_width=media["width"],
-            source_height=media["height"], crf=settings["crf"])
+        if faceswap_cfg.get("enabled"):
+            emit(context, "compose", "正在执行流式换脸与人像/背景一体化合成（Scheme A）", progress=20)
+            render = _render_with_faceswap(
+                faceswap_cfg, rgb=rgb, alpha=alpha, background=still,
+                rgb_sha256=person["sha256"], alpha_sha256=reference["alpha_sha256"], bg_sha256=background["sha256"],
+                output=visual, work=work, root=root, width=width, height=height,
+                source_width=media["width"], source_height=media["height"],
+                fps=media["fps_rational"], frame_count=media["frame_count"],
+                crf=settings["crf"], context=context,
+            )
+            fs_receipt = render.get("faceswap_receipt") or {}
+        else:
+            emit(context, "compose", "VideoFusion Studio 正在叠加人像与背景", progress=20)
+            render = render_background(rgb=rgb, alpha=alpha, background=still, output=visual, width=width, height=height,
+                fps=media["fps_rational"], frame_count=media["frame_count"], source_width=media["width"],
+                source_height=media["height"], crf=settings["crf"])
+            fs_receipt = None
         audio = mux_audio(visual, rgb, original, media, output) if media["audio"] else None
         if audio:
             visual.unlink()
@@ -249,6 +350,19 @@ def compose(context, directory, storage, config):
             "new_comfy_submissions": 0, "output_sha256": digest(output), "source_media": media,
             "output_media": output_media, **source_inputs, "audio_validation": audio, "timeline_validation": timeline,
             "alpha_mode": "straight", "full_decode_verified": True, "created_at": time.time()}
+        if fs_receipt:
+            manifest["faceswap"] = {
+                "schema": fs_receipt.get("schema"),
+                "face_source": fs_receipt.get("face_source"),
+                "face_id": fs_receipt.get("face_id"),
+                "face_name": fs_receipt.get("face_name"),
+                "target_face_path": fs_receipt.get("target_face_path"),
+                "target_face_sha256": fs_receipt.get("target_face_sha256"),
+                "target_embedding_path": fs_receipt.get("target_embedding_path"),
+                "swap_coverage_ratio": fs_receipt.get("swap_coverage_ratio"),
+                "compose_generation": faceswap_cfg.get("generation", 1),
+                "analysis_cache_key": fs_receipt.get("analysis_cache_key"),
+            }
         write_json(work / "manifest.json", manifest)
         work.rename(root)
     return manifest, root, False
@@ -273,10 +387,14 @@ def main():
         else:
             manifest, directory, cached = compose(context, args.directory.resolve(), args.factory_storage_root.resolve(), config)
             manifest_path = directory / "manifest.json"
+            fs_meta = manifest.get("faceswap") or {}
             result["assets"] = [{"asset_type": "COMPOSITION_VIDEO", "path": str(directory / "Composite.mp4"),
                 "sha256": manifest["output_sha256"], "source_system": ENGINE,
                 "legacy_reference": {"manifest_path": str(manifest_path), "manifest_sha256": digest(manifest_path),
-                    **{key: manifest[key] for key in ("input_fingerprint", "rgb_sha256", "alpha_sha256", "cutout_inference_executions")}}}]
+                    **{key: manifest[key] for key in ("input_fingerprint", "rgb_sha256", "alpha_sha256", "cutout_inference_executions")},
+                    **({k: fs_meta[k] for k in ("face_source", "face_id", "face_name", "target_face_path",
+                                                 "target_face_sha256", "target_embedding_path",
+                                                 "swap_coverage_ratio", "compose_generation") if k in fs_meta} if fs_meta else {})}}]
             result["metadata"] = {"renderer": ENGINE, "manifest_path": str(manifest_path),
                                   "full_decode_verified": True, "cache_hit": cached}
     except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError) as error:

@@ -109,6 +109,21 @@ def checks(search_path=None):
     return paths, missing
 
 
+FACESWAP_FILES = ("retinaface_10g.onnx", "arcface_w600k_r50.onnx", "fairface.onnx", "hyperswap_1a_256.onnx",
+                  "xseg_3.onnx", "bisenet_resnet_34.onnx", "gfpgan_1.4.onnx")
+
+
+def faceswap_note():
+    """Non-blocking: the local face-swap stage is optional until its environment is installed."""
+    root = ROOT / "faceswap"
+    if not root.is_dir():
+        return ""
+    absent = [name for name in FACESWAP_FILES if not (root / "models" / name).is_file()]
+    if not _venv_python(root).is_file() or absent:
+        return "提示：本机换脸环境未就绪（faceswap/.venv 或模型缺失）；开启自动换脸时任务会暂停在换脸前。请运行 ./setup-local.sh。"
+    return ""
+
+
 def runtime_lease():
     """Share one stable inode with offline maintenance; never truncate its receipt."""
     RUNTIME.mkdir(exist_ok=True)
@@ -170,6 +185,9 @@ def main(argv=None):
     if missing:
         print("尚未配置：" + "、".join(missing) + "。请按 README 安装本项目依赖。", file=sys.stderr)
         return 2
+    note = faceswap_note()
+    if note:
+        print(note, file=sys.stderr)
     if args.action == "check":
         print("本项目运行依赖已找到。未启动采集或生产。")
         return 0

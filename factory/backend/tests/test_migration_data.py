@@ -20,17 +20,17 @@ class MigrationDataTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.root = Path(self.temporary.name).resolve()
         self.db = self.root / "source.db"
-        self.mapping = [("/Users/xiaoyao/AI_Video_Factory", "D:\\AI_Video_Factory")]
+        self.mapping = [("/Users/example/AI_Video_Factory", "D:\\AI_Video_Factory")]
         with closing(sqlite3.connect(self.db)) as connection, connection:
             connection.execute("PRAGMA foreign_keys=ON")
             connection.executescript("CREATE TABLE tasks(id TEXT PRIMARY KEY, context JSON, status TEXT);"
                                      "CREATE TABLE video_assets(id TEXT PRIMARY KEY,task_id TEXT REFERENCES tasks(id),storage_path TEXT,legacy_reference JSON);"
                                      "CREATE TABLE workflow_snapshots(id TEXT PRIMARY KEY,workflow JSON);"
                                      "CREATE TABLE processing_runs(id TEXT PRIMARY KEY,command JSON);")
-            connection.execute("INSERT INTO tasks VALUES(?,?,?)", ("task-1", json.dumps({"path": "/Users/xiaoyao/AI_Video_Factory/storage/a.mp4", "sha256": "a" * 64, "input_fingerprint": "b" * 64, "api_key": "do-not-export", "request": {"path": "/Users/xiaoyao/AI_Video_Factory/old-request"}}), "PAUSED"))
-            connection.execute("INSERT INTO video_assets VALUES(?,?,?,?)", ("asset-1", "task-1", "/Users/xiaoyao/AI_Video_Factory/storage/a.mp4", json.dumps({"manifest_path": "/Users/xiaoyao/AI_Video_Factory/storage/manifest.json", "manifest_sha256": "c" * 64})))
-            connection.execute("INSERT INTO workflow_snapshots VALUES(?,?)", ("workflow-1", json.dumps({"source": "/Users/xiaoyao/AI_Video_Factory/storage/a.mp4"})))
-            connection.execute("INSERT INTO processing_runs VALUES(?,?)", ("run-1", json.dumps(["python", "/Users/xiaoyao/AI_Video_Factory/old-request.py"])))
+            connection.execute("INSERT INTO tasks VALUES(?,?,?)", ("task-1", json.dumps({"path": "/Users/example/AI_Video_Factory/storage/a.mp4", "sha256": "a" * 64, "input_fingerprint": "b" * 64, "api_key": "do-not-export", "request": {"path": "/Users/example/AI_Video_Factory/old-request"}}), "PAUSED"))
+            connection.execute("INSERT INTO video_assets VALUES(?,?,?,?)", ("asset-1", "task-1", "/Users/example/AI_Video_Factory/storage/a.mp4", json.dumps({"manifest_path": "/Users/example/AI_Video_Factory/storage/manifest.json", "manifest_sha256": "c" * 64})))
+            connection.execute("INSERT INTO workflow_snapshots VALUES(?,?)", ("workflow-1", json.dumps({"source": "/Users/example/AI_Video_Factory/storage/a.mp4"})))
+            connection.execute("INSERT INTO processing_runs VALUES(?,?)", ("run-1", json.dumps(["python", "/Users/example/AI_Video_Factory/old-request.py"])))
 
     def tearDown(self):
         self.temporary.cleanup()
@@ -64,26 +64,26 @@ class MigrationDataTests(unittest.TestCase):
             migration.backup(self.db, self.root / "link" / "backup.db")
 
     def test_mapping_requires_complete_directory_prefix(self):
-        self.assertEqual(migration.mapped_path("/Users/xiaoyao/AI_Video_Factory2/a.mp4", self.mapping), "/Users/xiaoyao/AI_Video_Factory2/a.mp4")
-        self.assertEqual(migration.mapped_path("/Users/xiaoyao/AI_Video_Factory/中文 空格/a.mp4", self.mapping), "D:\\AI_Video_Factory\\中文 空格\\a.mp4")
+        self.assertEqual(migration.mapped_path("/Users/example/AI_Video_Factory2/a.mp4", self.mapping), "/Users/example/AI_Video_Factory2/a.mp4")
+        self.assertEqual(migration.mapped_path("/Users/example/AI_Video_Factory/中文 空格/a.mp4", self.mapping), "D:\\AI_Video_Factory\\中文 空格\\a.mp4")
 
     def test_mapping_rejects_traversal(self):
         with self.assertRaisesRegex(ValueError, "PATH_TRAVERSAL"):
-            migration.mapped_path("/Users/xiaoyao/AI_Video_Factory/../outside", self.mapping)
+            migration.mapped_path("/Users/example/AI_Video_Factory/../outside", self.mapping)
 
     def test_mapping_rejects_mixed_separators(self):
         with self.assertRaisesRegex(ValueError, "MIXED_SEPARATOR"):
-            migration.mapped_path("/Users/xiaoyao/AI_Video_Factory/a\\..\\b", self.mapping)
+            migration.mapped_path("/Users/example/AI_Video_Factory/a\\..\\b", self.mapping)
 
     def test_mapping_refuses_invalid_windows_filename(self):
         for name in ("a:b.mp4", "file?.mp4", "NUL.mp4", "trailing. "):
             with self.assertRaisesRegex(ValueError, "WINDOWS_FILENAME"):
-                migration.mapped_path("/Users/xiaoyao/AI_Video_Factory/" + name, self.mapping)
+                migration.mapped_path("/Users/example/AI_Video_Factory/" + name, self.mapping)
 
     def test_mapping_longest_prefix_first(self):
         mapping = self.root / "map.json"
-        mapping.write_text(json.dumps([{"from": "/Users/xiaoyao/AI_Video_Factory", "to": "D:\\Factory"}, {"from": "/Users/xiaoyao/AI_Video_Factory/storage", "to": "E:\\Media"}]))
-        self.assertEqual(migration.mapped_path("/Users/xiaoyao/AI_Video_Factory/storage/a", migration.load_mapping(mapping)), "E:\\Media\\a")
+        mapping.write_text(json.dumps([{"from": "/Users/example/AI_Video_Factory", "to": "D:\\Factory"}, {"from": "/Users/example/AI_Video_Factory/storage", "to": "E:\\Media"}]))
+        self.assertEqual(migration.mapped_path("/Users/example/AI_Video_Factory/storage/a", migration.load_mapping(mapping)), "E:\\Media\\a")
 
     def test_mapping_rejects_duplicate_prefixes(self):
         mapping = self.root / "map.json"
@@ -111,9 +111,9 @@ class MigrationDataTests(unittest.TestCase):
             self.assertEqual(context["sha256"], "a" * 64)
             self.assertEqual(context["input_fingerprint"], "b" * 64)
             self.assertEqual(context["path"], "D:\\AI_Video_Factory\\storage\\a.mp4")
-            self.assertEqual(context["request"]["path"], "/Users/xiaoyao/AI_Video_Factory/old-request")
-            self.assertEqual(json.loads(connection.execute("SELECT workflow FROM workflow_snapshots").fetchone()[0])["source"], "/Users/xiaoyao/AI_Video_Factory/storage/a.mp4")
-            self.assertEqual(json.loads(connection.execute("SELECT command FROM processing_runs").fetchone()[0])[1], "/Users/xiaoyao/AI_Video_Factory/old-request.py")
+            self.assertEqual(context["request"]["path"], "/Users/example/AI_Video_Factory/old-request")
+            self.assertEqual(json.loads(connection.execute("SELECT workflow FROM workflow_snapshots").fetchone()[0])["source"], "/Users/example/AI_Video_Factory/storage/a.mp4")
+            self.assertEqual(json.loads(connection.execute("SELECT command FROM processing_runs").fetchone()[0])[1], "/Users/example/AI_Video_Factory/old-request.py")
             self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
 
     def test_apply_refuses_changed_source(self):

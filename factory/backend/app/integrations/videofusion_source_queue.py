@@ -715,7 +715,7 @@ class VideoFusionSourceQueue:
                 continue
             already_sent = entry.get("status") in {"DISPATCHING", "DISPATCHED"} or bool(entry.get("native_queue_entry_id"))
             explicit = entry["origin"] == OPERATOR_ORIGIN
-            if not already_sent and (task["status"] == "COMPLETED" or self._has_existing_cutout(state, task, explicit=explicit)):
+            if task["status"] == "COMPLETED" or (not already_sent and self._has_existing_cutout(state, task, explicit=explicit)):
                 continue
             try:
                 source = self._entry_source(state, task, entry)
@@ -807,6 +807,9 @@ class VideoFusionSourceQueue:
 
     async def _advance(self):
         staged = await asyncio.to_thread(self._stage)
+        await self._dispatch(staged)
+
+    async def _dispatch(self, staged):
         if not staged or self.closing:
             return
         async with self._client() as client:
@@ -874,35 +877,39 @@ class VideoFusionSourceQueue:
                         return
                     continue
                 media_id = matching[0]["id"]
-                if self._needs_canonicalization(entry):
-                    canonical = await asyncio.to_thread(self._canonicalize_legacy_entry, entry, packet, queue, media_id)
-                    if not canonical:
-                        # A concurrent change, a busy task or a source-evidence
-                        # mismatch means the old receipt remains authoritative
-                        # enough to block re-submission until it is resolved.
-                        continue
-                    entry = canonical
+                try:
                     if self._needs_canonicalization(entry):
-                        # The only possible outcome here is a retained active
-                        # or unknown legacy native row.  Never POST a second
-                        # job while it is present.
+                        canonical = await asyncio.to_thread(self._canonicalize_legacy_entry, entry, packet, queue, media_id)
+                        if not canonical:
+                            # A concurrent change, a busy task or a source-evidence
+                            # mismatch means the old receipt remains authoritative
+                            # enough to block re-submission until it is resolved.
+                            continue
+                        entry = canonical
+                        if self._needs_canonicalization(entry):
+                            # The only possible outcome here is a retained active
+                            # or unknown legacy native row.  Never POST a second
+                            # job while it is present.
+                            continue
+                        if entry.get("native_queue_entry_id"):
+                            # A current canonical native receipt was found and
+                            # rebound atomically above. It already owns this
+                            # handoff; nothing may be submitted again.
+                            continue
+                        # The canonicalization gate established that any old rows
+                        # for this handoff are terminal. They are history, not a
+                        # current Jianying receipt, so do not let them prevent the
+                        # one idempotent canonical submission below.
+                        queue = [row for row in queue if row not in self._matching_native_rows(queue, packet, media_id)]
+                    native = self._native_receipt(queue, packet, media_id)
+                    if native and not (native.get("status") == "failed"
+                                       and entry.get("manual_retry_requested") is True
+                                       and entry.get("status") == "QUEUED"):
+                        await asyncio.to_thread(self._record_native, entry, packet, native,
+                                                export_profile_verified=native.get("export_profile_verified"))
                         continue
-                    if entry.get("native_queue_entry_id"):
-                        # A current canonical native receipt was found and
-                        # rebound atomically above. It already owns this
-                        # handoff; nothing may be submitted again.
-                        continue
-                    # The canonicalization gate established that any old rows
-                    # for this handoff are terminal. They are history, not a
-                    # current Jianying receipt, so do not let them prevent the
-                    # one idempotent canonical submission below.
-                    queue = [row for row in queue if row not in self._matching_native_rows(queue, packet, media_id)]
-                native = self._native_receipt(queue, packet, media_id)
-                if native and not (native.get("status") == "failed"
-                                   and entry.get("manual_retry_requested") is True
-                                   and entry.get("status") == "QUEUED"):
-                    await asyncio.to_thread(self._record_native, entry, packet, native,
-                                            export_profile_verified=native.get("export_profile_verified"))
+                except ValueError as exc:
+                    LOGGER.info("VideoFusion source handoff entry skipped (%s): %s", entry.get("task_id"), exc)
                     continue
                 retryable_missing = (
                     entry.get("status") == "DISPATCHING"

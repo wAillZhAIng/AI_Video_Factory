@@ -27,7 +27,8 @@ export function CollectorUnattendedPanel() {
   const prepare=useMutation({mutationFn:()=>request<TriagePlan>("/api/collector/auto-triage/plan",{method:"POST"}),onSuccess:value=>{setPlan(value);setReceipt(null);setConfirmed(false);setError("");},onError:exc=>setError(exc.message)});
   const apply=useMutation({mutationFn:()=>request<TriageReceipt>("/api/collector/auto-triage/apply",{method:"POST",body:JSON.stringify({plan_id:plan!.plan_id,fingerprint:plan!.fingerprint,confirmed:true})}),onSuccess:async value=>{setReceipt(value);setConfirmed(false);setError("");await client.invalidateQueries({queryKey:["factory"]});await client.invalidateQueries({queryKey:["production-queue"]});},onError:exc=>{setError(exc.message);setConfirmed(false);}});
   const busy=save.isPending || prepare.isPending || apply.isPending;
-  return <Panel title="无人值守采集" description="机器决定通过、拒绝或隔离；不确定不是通过，成片人工审核仍独立保留。">
+  return <Panel title="无人值守采集" description="已开启时：通过机器筛选的视频直接交给 VidBee 下载入库并自动进入剪映抠像队列，无需逐条人工采集审核；不确定按未通过处理，成片人工审核仍独立保留。">
+    <p className="mb-3 text-xs text-muted-foreground">{policy.data?.enabled ? "已开启全自动直通 VidBee 下载入库（免逐条人工采集审核）" : "已关闭：采集候选需在下方「独立人工采集审核」逐条确认。"}</p>
     {policy.isError?<p role="alert" className="text-xs text-red-600">策略读取失败：{policy.error.message}；未假定策略启用。</p>:policy.isPending?<p role="status" className="text-xs">正在读取已保存策略…</p>:<div className="flex flex-wrap items-center gap-3">
       <label className="flex items-center gap-2 text-xs"><input type="checkbox" aria-label="启用无人值守采集" checked={policy.data.enabled} disabled={busy} onChange={event=>save.mutate(event.target.checked)}/>启用无人值守采集</label>
       <span className="text-[10px] text-muted-foreground">仅确认尚未提交的网络故障最多重试 {policy.data.safe_pre_submit_retry_limit} 次；未知请求不重交。</span>

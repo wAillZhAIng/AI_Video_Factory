@@ -14,8 +14,8 @@ from common import file_hash, save_json
 
 
 class FixedChatRequestTests(unittest.TestCase):
-    original_chat = "https://chatgpt.com/c/6ac458cf-cc34-83ea-b98c-7aa5aac937a7"
-    current_chat = "https://chatgpt.com/c/6ac4562f-cc34-83ea-b98c-7aa5aac937a7"
+    original_chat = "https://chatgpt.com/c/00000000-0000-0000-0000-000000000001"
+    current_chat = "https://chatgpt.com/c/00000000-0000-0000-0000-000000000002"
 
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()

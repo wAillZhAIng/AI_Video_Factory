@@ -29,7 +29,7 @@ class RPAProbeTests(unittest.TestCase):
         patcher = patch.object(rpa_probe, "CONSUMER_SHA256", self.consumer_hash)
         patcher.start()
         self.addCleanup(patcher.stop)
-        self.url = "https://chatgpt.com/c/6ac458cf-cc34-83ea-b98c-7aa5aac937a7"
+        self.url = "https://chatgpt.com/c/00000000-0000-0000-0000-000000000001"
 
     def create(self):
         result = rpa_probe.create_probe(self.root, self.url, self.consumer)

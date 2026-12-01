@@ -470,7 +470,10 @@ class JianyingFineModeSafetyTests(unittest.TestCase):
             source = root / "source.mp4"
             source.write_bytes(b"source")
             output = root / "output.mov"
-            with patch.object(ui, "_activate"), \
+            with patch.object(ui, "_wait_for_rpa_foreground_quiet"), \
+                 patch.object(ui, "_jianying_ui_responsive", return_value=True), \
+                 patch.object(ui, "_relaunch_jianying_clean_home"), \
+                 patch.object(ui, "_activate"), \
                  patch.object(ui, "_trigger_fine_matting", side_effect=RuntimeError("JIAN_YING_FINE_MODE_READBACK_NOT_SELECTED")), \
                  patch.object(ui, "_wait_for_export_deadline") as wait_for_deadline, \
                  patch.object(ui, "_export_mov") as export:
@@ -688,6 +691,7 @@ class JianyingExportEvidenceTests(unittest.TestCase):
             {"role": "button", "name": "ExportOkBtn", "description": "ExportOkBtn", "value": ""},
         ]
         with patch.object(ui, "_activate"), patch.object(ui, "_current_draft_title", return_value="draft"), \
+             patch.object(ui, "_swift_ax_query", return_value=[]), \
              patch.object(ui, "_as", side_effect=[("", ""), ("导出-draft", "")]), \
              patch.object(ui, "_export_dialog_controls", return_value=controls), \
              patch.object(ui, "_press_export_ax_control") as press, patch.object(ui.time, "sleep"):

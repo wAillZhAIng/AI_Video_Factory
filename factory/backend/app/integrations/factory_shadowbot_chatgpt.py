@@ -1354,9 +1354,23 @@ def late_submitted_download_proof(request_path, request):
             for row in ledger.get('requests',[]):
                 if row.get('family') == 'background' and row.get('request_key') == reservation_key:
                     reservations.append((ledger, ledger_sha, row))
-        if (len(reservations) != 1 or reservations[0][2].get('status') != 'RESERVED'
-                or not reservations[0][0].get('authorization_id')):
-            return None
+        if reservations:
+            if (len(reservations) != 1 or reservations[0][2].get('status') != 'RESERVED'
+                    or not reservations[0][0].get('authorization_id')):
+                return None
+            reservation_auth_id = reservations[0][0]['authorization_id']
+            reservation_ledger_sha = reservations[0][1]
+        else:
+            active, active_sha = read(storage/'external_budget'/'active.json')
+            limits = active.get('limits')
+            if (active.get('status') != 'APPROVED'
+                    or active.get('limit_policy') != 'UNLIMITED_USER_AUTHORIZED'
+                    or not isinstance(active.get('id'), str) or not active.get('id')
+                    or not isinstance(limits, dict) or 'background' not in limits
+                    or limits.get('background') is not None):
+                return None
+            reservation_auth_id = active['id']
+            reservation_ledger_sha = active_sha
         result = {'request_path':str(request_path.resolve()), 'identity':request['identity'],
             'execution_id':request['execution_id'], 'late_bound_image_recovery':True, 'lookup_only':True,
             'completed':completed, 'prompt_turn_key':prompt_turn, 'baseline_turn_keys':baseline,
@@ -1364,8 +1378,8 @@ def late_submitted_download_proof(request_path, request):
             'submit_receipt_sha256':receipt_sha, 'presubmit_checkpoint_sha256':checkpoint_sha,
             'source_response_sha256':archive_sha, 'current_response_sha256':response_sha,
             'original_claim_sha256':claim_shas[1], 'download_claim_sha256':None if ack_frame else claim_shas[2],
-            'reservation_key':reservation_key, 'reservation_authorization_id':reservations[0][0]['authorization_id'],
-            'reservation_ledger_sha256':reservations[0][1]}
+            'reservation_key':reservation_key, 'reservation_authorization_id':reservation_auth_id,
+            'reservation_ledger_sha256':reservation_ledger_sha}
         if ack_frame:
             result['acknowledged_browser_frame_error'] = True
             result['lookup_attempted'] = not direct_frame

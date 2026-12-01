@@ -56,6 +56,28 @@ class CollectorService:
         self.jobs: dict[str, asyncio.Task] = {}
         self.source_reconcile_lock = asyncio.Lock()
         self.source_reviews = SourceWatermarkReview(repository, settings, self)
+        # Optional coroutine ``(source_asset_id) -> result`` wired by the app.  A
+        # verified VidBee source that the machine triage accepted is handed to the
+        # cutout queue without a per-video human confirmation.
+        self.auto_handoff = None
+
+    async def _auto_handoff_source(self, task_id: str) -> None:
+        if self.auto_handoff is None or not load_policy(self.settings)["enabled"]:
+            return
+        state = await asyncio.to_thread(self.repository.state)
+        task = find(state, "tasks", task_id)
+        if task["status"] != "COLLECTED" or task["context"].get("collection_identity", {}).get("status") == "DUPLICATE_SKIPPED":
+            return
+        source = next((row for row in reversed(state["assets"]) if row["task_id"] == task_id and row["type"] == "source"
+                       and row.get("registry_status") == "registered"), None)
+        if source is None:
+            return
+        try:
+            result = await self.auto_handoff(source["id"])
+            message = "[AUTO HANDOFF] " + str(result.get("status")) + ": " + str(result.get("message"))
+        except Exception as exc:  # the verified source and its record stay untouched
+            message = "[AUTO HANDOFF] 未入队：" + type(exc).__name__
+        await asyncio.to_thread(self.repository.mutate, lambda current: audit(current, "collector.auto_handoff", task_id, message, task_id))
 
     def rules(self) -> dict:
         return read_production_rules(self.settings)
@@ -983,6 +1005,7 @@ class CollectorService:
         if verified_download.get("verification_run_id") == run_id:
             await self.hub.broadcast(ProductionEvent(type="STAGE_COMPLETED", task_id=task_id, run_id=run_id, stage="download",
                 status="READY", message="原 VidBee 视频已核验；核验记录关联 Collector Run，不伪造下载时间", data=verified_download))
+        await self._auto_handoff_source(task_id)
 
     def _run_end(self, run, process, started):
         finished = now()

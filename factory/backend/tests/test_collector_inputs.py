@@ -22,7 +22,7 @@ from app.integrations.excel_mapping import mapped_workbook, worksheet_info
 
 
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j1ioAAAAASUVORK5CYII=")
-LEGACY_ROOT = Path("/Users/xiaoyao/TikTok_Auto")
+LEGACY_ROOT = Path("/Users/example/TikTok_Auto")
 
 
 def workbook():

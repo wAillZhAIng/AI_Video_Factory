@@ -1,0 +1,28 @@
+# Local post-cutout face-swap + composition engine (Apple Silicon, Python 3.12). Copy to config.yaml.
+enabled: true
+models_dir: models
+temp_dir: ""                    # empty = system temp; set an external SSD path if the internal disk is small
+providers: auto                 # auto = CoreML then CPU; cpu = CPU only
+mflux_model: filipstrand/Z-Image-Turbo-mflux-4bit
+mflux_command: mflux-generate-z-image-turbo
+mflux_steps: 8
+mflux_size: 768
+swapper_model: hyperswap_1a_256
+enhancer_enabled: false
+enhancer_blend: 0.55
+reference_similarity: 0.40      # cosine similarity needed to treat a face as the locked speaker
+cluster_similarity: 0.45
+multi_host_mode: primary_only   # primary_only | swap_top_two
+occlusion_full_visible: 0.50    # visible-face ratio at/above which the swap is fully applied
+occlusion_skip_visible: 0.32    # visible-face ratio at/below which the original frame is kept (>68% covered)
+yaw_fade_start_deg: 50.0
+yaw_fade_end_deg: 65.0
+mask_blur: 0.12
+sample_interval_s: 0.25
+face_retries: 6
+crf: 18
+swap_passes: 2
+frame_stride_60fps: 2
+color_match_strength: 0.65
+max_host_similarity: 0.35
+library_dedup_similarity: 0.55

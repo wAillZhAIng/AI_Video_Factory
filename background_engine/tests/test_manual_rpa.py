@@ -24,7 +24,7 @@ class ManualQueueTests(unittest.TestCase):
         self.response_path = self.job / "rpa_response.json"
         self.request = {"action": "generate", "identity": self.identity,
                         "execution_id": self.execution_id, "instruction": "full prompt\nnegative prompt",
-                        "chatgpt_url": "https://chatgpt.com/c/6ac458cf-cc34-83ea-b98c-7aa5aac937a7", "response_path": str(self.response_path),
+                        "chatgpt_url": "https://chatgpt.com/c/00000000-0000-0000-0000-000000000001", "response_path": str(self.response_path),
                         "download_dir": str(self.job), "timeout_s": 600}
         self.ticket = {"identity": self.identity, "execution_id": self.execution_id,
                        "request_path": str(self.request_path)}

@@ -15,7 +15,7 @@ from types import SimpleNamespace
 from app.integrations.process_runner import BASE_ENV_KEYS
 from app.integrations.quality_adapter import CutoutQualityAdapter, QUALITY_VERSION
 
-QUALITY_PYTHON = Path('/Users/xiaoyao/ComfyUI/.venv/bin/python')
+QUALITY_PYTHON = Path('/Users/example/ComfyUI/.venv/bin/python')
 FIXTURE_SCRIPT = r'''
 import cv2, numpy as np, sys
 from pathlib import Path
