@@ -218,10 +218,15 @@ class FissionRoundTests(unittest.TestCase):
         # Fingerprint for round 2 differs from round 1
         fp_r2 = svc._fingerprint(task, "background", "prm-x", state=state)
         self.assertNotEqual(fp_r1, fp_r2)
-        # Registering a round-2 prompt isolates it to round 2
+        # Registering a round-2 prompt isolates it to round 2 without adding non-ORM columns to Prompt
         svc._register_prompt(task, {"id": "BG01", "prompt": "new", "negative_prompt": "neg", "cache_identity": "c2"}, "run-2")
-        self.assertEqual(len(svc._prompts_for_context(task)), 1)
-        self.assertEqual(svc._prompts_for_context(task)[0].get("fission_round"), 2)
+        r2_prompts = svc._prompts_for_context(task)
+        self.assertEqual(len(r2_prompts), 1)
+        self.assertNotIn("fission_round", r2_prompts[0])
+        self.assertIn(r2_prompts[0]["id"], task["context"]["production"]["fission_prompt_ids"]["2"])
+        # Validate against strict Pydantic PromptView schema (extra="forbid")!
+        from app.schemas import PromptView
+        PromptView.model_validate(r2_prompts[0])
 
 
 if __name__ == "__main__":

@@ -7400,12 +7400,17 @@ class ProductionService:
 
     def _prompts_for_context(self, task):
         state = self.repository.state()
-        round_no = int(task.get("context", {}).get("production", {}).get("fission_round") or 1)
+        prod = task.get("context", {}).get("production", {})
+        round_no = int(prod.get("fission_round") or 1)
+        fission_map = prod.get("fission_prompt_ids") or {}
+        if round_no > 1:
+            allowed = set(fission_map.get(str(round_no)) or ())
+            return [row for row in state["prompts"] if row["task_id"] == task["id"] and row["id"] in allowed]
+        later_ids = {pid for key, ids in fission_map.items() if str(key) != "1" for pid in (ids or ())}
         # Prompt rows are normal production records.  Historic local-cutout
         # context must neither filter them nor be used to rebuild a second
         # background path.
-        return [row for row in state["prompts"]
-                if row["task_id"] == task["id"] and int(row.get("fission_round") or 1) == round_no]
+        return [row for row in state["prompts"] if row["task_id"] == task["id"] and row["id"] not in later_ids]
 
     async def _saved_context(self, task):
         task_id = task["id"]
@@ -8572,18 +8577,22 @@ class ProductionService:
         fingerprint = hashlib.sha256(json.dumps({key: record.get(key) for key in ("cache_identity", "id", "prompt", "negative_prompt")}, sort_keys=True).encode()).hexdigest()
         def change(state):
             live_task = find(state, "tasks", task["id"])
-            round_no = int(live_task.get("context", {}).get("production", {}).get("fission_round") or 1)
+            live_prod = live_task.setdefault("context", {}).setdefault("production", {})
+            round_no = int(live_prod.get("fission_round") or 1)
+            fission_map = live_prod.get("fission_prompt_ids") or {}
+            round_ids = set(fission_map.get(str(round_no)) or ()) if round_no > 1 else None
             existing = next((row for row in state["prompts"]
                              if row["task_id"] == task["id"] and row.get("fingerprint") == fingerprint
-                             and int(row.get("fission_round") or 1) == round_no), None)
+                             and (round_ids is None or row["id"] in round_ids)), None)
             if existing:
                 return
             identifier = new_id("prompt")
             state["prompts"].append({"id": identifier, "task_id": task["id"], "prompt": record["prompt"],
                 "negative_prompt": record["negative_prompt"], "provider": "chatgpt_rpa", "scene_type": record.get("scene", record.get("scene_type", "")),
                 "style": "", "lighting": "", "color": "", "aspect_ratio": "9:16", "created_at": now(), "ordinal": int(record["id"][2:]),
-                "status": record.get("status", "READY"), "processing_run_id": run_id, "fingerprint": fingerprint,
-                **({"fission_round": round_no} if round_no > 1 else {})})
+                "status": record.get("status", "READY"), "processing_run_id": run_id, "fingerprint": fingerprint})
+            if round_no > 1:
+                live_prod.setdefault("fission_prompt_ids", {}).setdefault(str(round_no), []).append(identifier)
         self.repository.mutate(change)
 
     async def _quality(self, batch_id, task_id, person, composition=None):
