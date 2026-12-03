@@ -295,3 +295,20 @@ class VideoFusionCompletionTests(unittest.IsolatedAsyncioTestCase):
             composition_mother_identity(self.person, reference, {"audio": []}),
             {"source_sha256": self.source["sha256"], "audio": {"source": None}},
         )
+
+    async def test_automatic_quality_fail_releases_serial_cursor_for_next_task(self):
+        def setup_auto_queue(state):
+            task = find(state, "tasks", self.task_id)
+            task["context"]["production"]["videofusion_policy"].update(
+                schema="factory.videofusion-policy.v2",
+                composition_review="AUTOMATIC_AFTER_VERIFIED_ALPHA_GATE",
+            )
+            group = task["context"]["person_serial_queues"][0]
+            group["automatic"] = True
+            group["items"].append({"task_id": "tsk-next", "person_asset_id": "ast-next"})
+        self.repository.mutate(setup_auto_queue)
+        self.service._release_serial_quality_blocked(self.task_id, self.person, {"status": "FAIL"})
+        group = self.repository.state()["tasks"][0]["context"]["person_serial_queues"][0]
+        self.assertEqual(group["cursor"], 1)
+        self.assertEqual(group["status"], "ACTIVE")
+        self.assertEqual(group["skipped"][0]["task_id"], self.task_id)

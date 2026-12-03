@@ -29,15 +29,18 @@ def require_rpa(config: dict) -> Path:
 def prepare_background_image(entry: dict, job: dict, directory: Path, media: dict, config: dict) -> tuple[Path, dict]:
     state_path = directory / "background_image.json"
     image = directory / "background.png"
+    fission_round = int(entry.get("fission_round") or 1)
+    round_suffix = f"\n（第{fission_round}轮裂变新背景）" if fission_round > 1 else ""
     instruction = (f"请直接生成一张背景图片，单张静态实景摄影图，用于{entry['country']}市场的"
         f"{entry['keyword']}产品人像视频背景。画幅比例 {media['width']}:{media['height']}。"
         "画面中不要出现人物、手、产品、包装、品牌Logo、水印或文字；中央留出人物位置。"
         "不要生成视频、拼图或多张图片。场景要求：\n" + job["prompt"] +
-        "\n避免以下内容：\n" + job["negative_prompt"])
-    identity = hashlib.sha256(json.dumps({"instruction": instruction, "app_id": config["rpa_app_id"]},
+        "\n避免以下内容：\n" + job["negative_prompt"] + round_suffix)
+    base_identity = hashlib.sha256(json.dumps({"instruction": instruction, "app_id": config["rpa_app_id"]},
         ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    identity = base_identity
     state = json.loads(state_path.read_text()) if state_path.is_file() else {}
-    if state and state.get("identity") != identity:
+    if state and state.get("identity") != identity and state.get("base_identity") != base_identity:
         raise RuntimeError("rpa_background_context_changed: existing image and request preserved")
     if state.get("status") == "completed":
         if not image.is_file() or file_hash(image) != state["image_sha256"]:
@@ -54,7 +57,8 @@ def prepare_background_image(entry: dict, job: dict, directory: Path, media: dic
         old_execution_id = state.get("execution_id")
         attempt = str(time.time_ns())
         state_path.replace(directory / f"background_image_attempt_{attempt}.json")
-        for path in (request_path, response_path, directory / "rpa_ui_state.json"):
+        for path in (request_path, response_path, directory / "rpa_ui_state.json",
+                     directory / "rpa_submit_receipt.json", directory / "rpa_presubmit_checkpoint.json"):
             if path.exists():
                 path.replace(directory / f"{path.stem}_attempt_{attempt}.json")
         if old_execution_id:
@@ -62,6 +66,9 @@ def prepare_background_image(entry: dict, job: dict, directory: Path, media: dic
                 stale_ticket = queue / f"{old_execution_id}{suffix}"
                 if stale_ticket.exists():
                     stale_ticket.unlink()
+        instruction = f"{instruction}\n（重试 #{attempt[-6:]}）"
+        identity = hashlib.sha256(json.dumps({"instruction": instruction, "app_id": config["rpa_app_id"]},
+            ensure_ascii=False, sort_keys=True).encode()).hexdigest()
         state = {}
     if state and state.get("execution_mode") != "manual_workflow":
         raise RuntimeError("rpa_legacy_attempt_preserved: 旧CLI请求不会自动重发；确认已停止后显式--retry-background")
@@ -77,9 +84,9 @@ def prepare_background_image(entry: dict, job: dict, directory: Path, media: dic
             "browser_download_dir": str(Path(str(config.get("rpa_browser_download_dir", Path.home() / "Downloads"))).expanduser().resolve()),
             "download_timeout_s": config.get("rpa_download_timeout_s", 120),
             "timeout_s": config.get("rpa_timeout_s", 600)})
-        state = {"status": "awaiting_desktop", "identity": identity, "instruction": instruction,
-                 "request_path": str(request_path.resolve()), "app_id": config["rpa_app_id"],
-                 "execution_mode": "manual_workflow", "execution_id": execution_id}
+        state = {"status": "awaiting_desktop", "identity": identity, "base_identity": base_identity,
+                 "instruction": instruction, "request_path": str(request_path.resolve()),
+                 "app_id": config["rpa_app_id"], "execution_mode": "manual_workflow", "execution_id": execution_id}
         save_json(state_path, state)
     execution_id = state["execution_id"]
     ticket = queue / f"{execution_id}.json"

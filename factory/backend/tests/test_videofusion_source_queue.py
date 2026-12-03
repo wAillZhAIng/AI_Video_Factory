@@ -604,3 +604,58 @@ class VideoFusionSourceQueueTests(unittest.IsolatedAsyncioTestCase):
         receipt = self.intake.get(self.tasks[0][0])
         self.assertEqual(receipt["status"], "QUEUED")
         self.assertEqual(receipt["error_code"], "VIDEOFUSION_RUNTIME_IDENTITY_MISMATCH")
+
+    async def test_paused_collector_batch_does_not_block_finished_source_admission(self):
+        task_id, asset_id = self.tasks[0][:2]
+        sibling_id = self.tasks[1][0]
+        self.repository.data["batches"].append({
+            "id": "batch-collector-paused",
+            "status": "PAUSED",
+            "active_task_id": sibling_id,
+            "task_ids": [task_id, sibling_id],
+            "items": [
+                {"task_id": task_id, "status": "WAITING_REVIEW", "stage": "review"},
+                {"task_id": sibling_id, "status": "CREATED", "stage": "collector"},
+            ],
+        })
+        result = await self.intake.start_from_asset(asset_id)
+        self.assertTrue(result["accepted"])
+        self.assertEqual(result["status"], "QUEUED")
+
+    async def test_paused_batch_still_blocks_uncollected_or_downstream_stage(self):
+        task_id, asset_id = self.tasks[0][:2]
+        sibling_id, sibling_asset = self.tasks[1][:2]
+        self.repository.data["batches"].append({
+            "id": "batch-mixed-paused",
+            "status": "PAUSED",
+            "active_task_id": None,
+            "task_ids": [task_id, sibling_id],
+            "items": [
+                {"task_id": task_id, "status": "CREATED", "stage": "collector"},
+                {"task_id": sibling_id, "status": "WAITING_MANUAL", "stage": "background"},
+            ],
+        })
+        first = await self.intake.start_from_asset(asset_id)
+        second = await self.intake.start_from_asset(sibling_asset)
+        self.assertEqual((first["status"], first["code"]), ("BLOCKED", "TASK_HAS_EXISTING_WORK"))
+        self.assertEqual((second["status"], second["code"]), ("BLOCKED", "TASK_HAS_EXISTING_WORK"))
+
+    async def test_handed_off_waiting_review_returns_blocked_instead_of_background_queued(self):
+        task_id, asset_id = self.tasks[0][:2]
+        queued = await self.intake.start_from_asset(asset_id)
+        self.assertEqual(queued["status"], "QUEUED")
+        task = next(t for t in self.repository.data["tasks"] if t["id"] == task_id)
+        task["context"]["review_production_queue"]["native_status"] = "handed_off"
+        task["status"] = "WAITING_REVIEW"
+        task["current_stage"] = "person"
+        task["context"].setdefault("production", {})["waiting"] = {
+            "status": "WAITING_REVIEW",
+            "reason": "VIDEOFUSION_SERIAL_QUEUE_REQUIRED",
+            "stage": "person",
+            "message": "当前人物没有对应的生产队列，未提交背景请求。",
+        }
+        result = await self.intake.start_from_asset(asset_id)
+        self.assertFalse(result["accepted"])
+        self.assertEqual(result["status"], "BLOCKED")
+        self.assertEqual(result["code"], "VIDEOFUSION_SERIAL_QUEUE_REQUIRED")
+        self.assertIn("VIDEOFUSION_SERIAL_QUEUE_REQUIRED", result["message"])

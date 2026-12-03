@@ -363,8 +363,7 @@ class VideoFusionSourceQueue:
     @staticmethod
     def _busy(state, task_id):
         return (any(run.get("task_id") == task_id and str(run.get("status")).lower() in ACTIVE_RUN for run in state["runs"])
-                or any(batch.get("status") in ACTIVE_BATCH
-                       and (task_id in batch.get("task_ids", []) or any(item.get("task_id") == task_id for item in batch.get("items", [])))
+                or any(SourceQueueGuards.batch_busy_for_task(batch, task_id)
                        for batch in state["batches"]))
 
     def _asset_intake(self, state, task, source, *, save=False):
@@ -406,6 +405,14 @@ class VideoFusionSourceQueue:
                 return result("HANDOFF_PENDING", "剪映精细抠像已通过 Alpha 质量门禁，正在向背景生产交接。",
                               route=queue_route, accepted=True, entry=entry)
             if status == "handed_off":
+                waiting = (task.get("context", {}).get("production") or {}).get("waiting") or {}
+                if task.get("status") in {"WAITING_REVIEW", "WAITING_MANUAL", "FAILED"}:
+                    wait_code = waiting.get("reason") or f"TASK_{task.get('status')}"
+                    wait_msg = waiting.get("message") or "剪映抠像已交接，但下游生产已暂停或失败；请查看任务详情处理，不会静默重复提交。"
+                    wait_stage = waiting.get("stage") or task.get("current_stage", "quality")
+                    route = self.production.workflow_route(task_id, wait_stage) if wait_stage in {"quality", "review", "prompt", "background", "compose"} else f"/tasks/{task_id}"
+                    return result("BLOCKED", f"剪映抠像已交接，但当前任务停留在 {task.get('status')}（{wait_code}）：{wait_msg}",
+                                  route=route, code=wait_code, entry=entry)
                 stage = task.get("current_stage", "prompt")
                 route = self.production.workflow_route(task_id, stage) if stage in {"prompt", "background", "compose"} else f"/background?task={task_id}"
                 return result("BACKGROUND_QUEUED", "剪映 Alpha 验收已真实交接；背景与合成队列正在按同一任务推进。",

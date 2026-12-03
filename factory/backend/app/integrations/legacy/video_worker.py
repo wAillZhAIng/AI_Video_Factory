@@ -202,10 +202,14 @@ def entry_for(context: dict) -> dict:
         raise ValueError("source_video_missing")
     if not references or any(not path.is_file() for path in references):
         raise ValueError("product_image_missing")
-    return {"task_id": context["task_id"], "project_id": context["project_id"], "country": context["country"],
-            "keyword": context["keyword"], "product_id": context["product_id"], "context_id": context["context_id"],
-            "video_id": context["video_id"], "source_video": str(source), "reference_images": [str(path) for path in references],
-            "source_document": context["source_document"], "source_row": context["source_row"]}
+    entry = {"task_id": context["task_id"], "project_id": context["project_id"], "country": context["country"],
+             "keyword": context["keyword"], "product_id": context["product_id"], "context_id": context["context_id"],
+             "video_id": context["video_id"], "source_video": str(source), "reference_images": [str(path) for path in references],
+             "source_document": context["source_document"], "source_row": context["source_row"]}
+    fission_round = int(context.get("fission_round") or 1)
+    if fission_round > 1:
+        entry["fission_round"] = fission_round
+    return entry
 
 
 def cache_identity(entry: dict, config: dict) -> str:
@@ -297,7 +301,8 @@ def background_stage(context: dict, directory: Path, config: dict) -> dict:
     if context.get("external_budget_required") and not (job_directory / "background_image_request.json").is_file():
         from app.integrations.external_budget import reserve
         reserve(context["external_budget_root"], "background", entry["task_id"] + ":" + identity + ":" + job["id"])
-    image, provenance = prepare_background_image(entry, job, job_directory, media, config)
+    bg_config = {**config, "_retry_background": True} if context.get("allow_duplicate_billing") else config
+    image, provenance = prepare_background_image(entry, job, job_directory, media, bg_config)
     image = Path(image).resolve()
     if not image.is_relative_to(job_directory.resolve()) or not image.is_file() or not image.stat().st_size:
         raise ValueError("background_output_not_found")

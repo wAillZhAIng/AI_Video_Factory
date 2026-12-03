@@ -293,6 +293,18 @@ class SourceQueueDirectDispatchTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ComposeWorkerSchemeATests(unittest.TestCase):
+    def test_production_context_preserves_faceswap_payload(self):
+        from app.integrations.production_contracts import ProductionContext
+        sample = {
+            "task_id": "tsk-1", "project_id": "proj-1", "country": "US",
+            "keyword": "kw", "product_id": "p1", "context_id": "ctx-1",
+            "product_images": ["/tmp/img.png"], "source_document": "doc",
+            "source_row": 0, "video_id": "v1", "source_video": "/tmp/src.mp4",
+            "faceswap": {"enabled": True, "generation": 1, "face_plan": {"mode": "auto_new", "seed": 7}},
+        }
+        dumped = ProductionContext.model_validate(sample).model_dump()
+        self.assertEqual(dumped["faceswap"], sample["faceswap"])
+
     def test_faceswap_identity_part_changes_with_face_plan_and_settings(self):
         self.assertEqual(compose_worker._faceswap_identity_part(None), {"enabled": False})
         self.assertEqual(compose_worker._faceswap_identity_part({"enabled": False}), {"enabled": False})

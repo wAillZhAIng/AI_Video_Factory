@@ -21,6 +21,7 @@ from app.integrations.contracts import CollectorInput
 from app.integrations.completed_videos import PERSON_APPROVAL_POLICY
 from app.integrations.external_budget import ExternalBudgetExceeded
 from app.integrations.jianying_export_import import JianyingExportPersonImporter
+from app.integrations.source_queue_guards import SourceQueueGuards
 from app.integrations.videofusion_admission import VideoFusionAdmission
 from app.integrations.videofusion_production_permit import bind_production_permit
 from app.integrations.videofusion_source_evidence import (
@@ -343,7 +344,7 @@ class VideoFusionImportService:
             raise HTTPException(409, "VIDEO_FUSION_TASK_NOT_READY")
         if (any(row["task_id"] == task_id and row["status"] in {"queued", "running", "verifying"}
                 for row in current["runs"])
-                or any(row["status"] in {"QUEUED", "RUNNING", "PAUSED"} and task_id in row.get("task_ids", [])
+                or any(SourceQueueGuards.batch_busy_for_task(row, task_id)
                        for row in current["batches"])
                 or any(group.get("status") == "ACTIVE"
                        and not (owner.get("id") == task_id and task.get("status") in {"FAILED", "WAITING_REVIEW", "COMPLETED"})

@@ -200,6 +200,14 @@ def create_production_router(production):
         # allowed to continue their already-verified background pipeline.
         return await production.start_from_asset(asset_id, native_intake=native_intake)
 
+    @router.post("/api/assets/{asset_id}/start-fission", status_code=202)
+    async def start_fission_from_asset(asset_id: str, request: Request):
+        origin = request.headers.get("origin")
+        if (request.headers.get("sec-fetch-site") == "cross-site"
+                or origin is not None and origin.rstrip("/") != production.settings.frontend_origin.rstrip("/")):
+            raise HTTPException(403, "请从本机工作台启动素材裂变。")
+        return await production.start_fission_from_asset(asset_id)
+
     @router.get("/api/production/batches/{batch_id}")
     def batch(batch_id: str):
         value = find(production.repository.state(), "batches", batch_id)

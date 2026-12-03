@@ -2873,6 +2873,45 @@ def _trigger_fine_matting(src: Path, progress_cb=None, *, job_id: str, ffprobe: 
         # On live macOS JianyingPro, custom Qt controls expose AXStaticText with empty actions.
         # 1) Activate JianyingPro and click the exact AX-located keying tab (retry up to 3 times if first click only focuses window).
         print(f"[jianying-rpa] fine_matting_strict_err={first_exc!r}", flush=True)
+
+        def _dismiss_occluding_tooltips(tx: int, ty: int) -> None:
+            """Dismiss small JianyingPro onboarding tooltips (e.g. '知道了') overlapping (tx, ty)."""
+            tip_script = (
+                'tell application "System Events"\n'
+                f'  if not (exists process "{JIANYING_APP}") then return ""\n'
+                f'  tell process "{JIANYING_APP}"\n'
+                '    set out to ""\n'
+                '    repeat with w in every window\n'
+                '      try\n'
+                '        set sz to size of w\n'
+                '        set pos to position of w\n'
+                '        set ww to item 1 of sz\n'
+                '        set wh to item 2 of sz\n'
+                '        if ww > 100 and ww < 380 and wh > 40 and wh < 180 then\n'
+                '          set out to out & ((item 1 of pos) as text) & "," & ((item 2 of pos) as text) & "," & (ww as text) & "," & (wh as text) & linefeed\n'
+                '        end if\n'
+                '      end try\n'
+                '    end repeat\n'
+                '    return out\n'
+                '  end tell\n'
+                'end tell'
+            )
+            try:
+                tip_out, _ = _as(tip_script, timeout=5)
+            except Exception:
+                return
+            for line in (tip_out or "").splitlines():
+                nums = [int(v) for v in re.findall(r"-?\d+", line)]
+                if len(nums) != 4:
+                    continue
+                px, py, pw, ph = nums
+                if px - 8 <= tx <= px + pw + 8 and py - 8 <= ty <= py + ph + 8:
+                    dx = px + int(pw * 0.78)
+                    dy = py + int(ph * 0.68)
+                    print(f"[jianying-rpa] dismissing_occluding_tooltip rect=({px},{py},{pw},{ph}) click=({dx},{dy})", flush=True)
+                    _swift_click(dx, dy)
+                    time.sleep(0.5)
+
         ai_rows = []
         for key_attempt in range(3):
             _activate()
@@ -2886,7 +2925,10 @@ def _trigger_fine_matting(src: Path, progress_cb=None, *, job_id: str, ffprobe: 
                     continue
                 if r["description"] == _MATTING_KEYING_TAB_DESCRIPTION:
                     found_keying = True
-                    _swift_click(rp[0] + max(1, rp[2] // 2), rp[1] + max(1, rp[3] // 2))
+                    kx = rp[0] + max(1, rp[2] // 2)
+                    ky = rp[1] + max(1, rp[3] // 2) if key_attempt == 0 else rp[1] + max(1, rp[3] - 4)
+                    _dismiss_occluding_tooltips(kx, ky)
+                    _swift_click(kx, ky)
                     time.sleep(1.0)
                     break
                 elif r["description"] == "MainTimeLineRoot":

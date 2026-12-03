@@ -29,6 +29,8 @@ class ProductionContext(BaseModel):
     external_budget_required: bool = False
     external_budget_root: str | None = None
     allow_duplicate_billing: bool = False
+    faceswap: dict[str, Any] | None = None
+    fission_round: int = Field(default=1, ge=1)
 
 
 class ProductionResult(BaseModel):

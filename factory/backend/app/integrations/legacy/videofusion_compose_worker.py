@@ -199,7 +199,10 @@ def _faceswap_identity_part(faceswap_cfg):
 def _render_with_faceswap(faceswap_cfg, *, rgb, alpha, background, rgb_sha256, alpha_sha256, bg_sha256,
                           output, work, root, width, height, source_width, source_height,
                           fps, frame_count, crf, context):
-    python_path = Path(faceswap_cfg["python_path"]).resolve(strict=True)
+    # Keep the venv python symlink intact (do not .resolve()) so Python sees pyvenv.cfg / site-packages.
+    python_path = Path(faceswap_cfg["python_path"]).expanduser()
+    if not python_path.is_file():
+        raise FileNotFoundError(f"FACESWAP_PYTHON_MISSING: {python_path}")
     script_path = Path(faceswap_cfg["script_path"]).resolve(strict=True)
     lock_path = Path(faceswap_cfg["lock_path"]).resolve()
     req_path = work / "faceswap_stream_request.json"

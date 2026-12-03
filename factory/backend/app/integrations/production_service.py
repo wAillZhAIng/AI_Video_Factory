@@ -374,6 +374,108 @@ class ProductionService:
             raise HTTPException(404, "ASSET_NOT_FOUND：只支持已登记的原始视频或纯人像视频")
         raise HTTPException(409, "UNSUPPORTED_ASSET_TYPE：当前素材类型不能进入抠像或背景合成")
 
+    async def start_fission_from_asset(self, asset_id):
+        """Start a new full fission round (20 new prompts + 20 new backgrounds + 20 new faces)
+        reusing the already-verified lossless person RGB+Alpha mother asset without re-cutting."""
+        self._history_guard(asset_id=asset_id)
+        async with self.start_lock:
+            state = await asyncio.to_thread(self.repository.state)
+            asset = next((row for row in state["assets"] if row["id"] == asset_id and row.get("registry_status") == "registered"), None)
+            if asset is None or asset.get("type") not in {"source", "person"}:
+                raise HTTPException(404, "ASSET_NOT_FOUND：只支持已登记的原始视频或纯人像视频")
+            task_id = asset["task_id"]
+            task = find(state, "tasks", task_id)
+            if task.get("execution_mode") != "integration":
+                raise HTTPException(409, "REAL_TASK_REQUIRED：该素材没有真实生产任务")
+            if task.get("status") != "COMPLETED":
+                raise HTTPException(409, f"FISSION_REQUIRES_COMPLETED_TASK：当前任务状态为 {task.get('status')}，请等待当前轮次完成后再发起新一轮裂变")
+            production = task.get("context", {}).get("production", {})
+            if asset["type"] == "person":
+                person = asset
+            else:
+                person_id = production.get("current_person_asset_id")
+                person = next((row for row in state["assets"] if row["id"] == person_id
+                               and row.get("task_id") == task_id and row.get("type") == "person"
+                               and row.get("registry_status") == "registered"), None)
+            if not person or not self.business_asset(person) or person.get("source_system") not in JIANYING_PERSON_SOURCES:
+                raise HTTPException(409, "FISSION_PERSON_ASSET_REQUIRED：尚未找到可复用的已验证纯人像母资产，请先完成首次抠像")
+            if production.get("current_person_asset_id") != person["id"]:
+                raise HTTPException(409, "FISSION_PERSON_NOT_CURRENT：只能基于当前任务的生效纯人像版本开启新一轮裂变")
+            source = next((row for row in reversed(state["assets"]) if row.get("task_id") == task_id
+                           and row.get("type") == "source" and row.get("registry_status") == "registered"
+                           and self.business_asset(row)), None)
+            if not source:
+                raise HTTPException(409, "SOURCE_ASSET_REQUIRED：缺少已登记的原始视频")
+            if not self._alpha_available(person) or not self._person_review_approved(task_id, person):
+                raise HTTPException(409, "FISSION_PERSON_NOT_VERIFIED：纯人像 Alpha 母资产或授权回执未核验通过")
+            verified_quality = await asyncio.to_thread(self._resolved_person_quality, task_id, person)
+            if not await asyncio.to_thread(self._videofusion_person_quality_accepted, task_id, person, verified_quality):
+                raise HTTPException(409, "FISSION_PERSON_QUALITY_NOT_PASS：纯人像几何质检未通过，不能发起裂变")
+            if (any(r.get("task_id") == task_id and r.get("status") in {"queued", "running", "verifying"} for r in state["runs"])
+                    or any(b.get("status") in ACTIVE_BATCHES and task_id in b.get("task_ids", []) for b in state["batches"])):
+                raise HTTPException(409, "FISSION_TASK_BUSY：该任务当前仍有运行中的生产批次")
+            active_serial = self._serial_active(state)
+            if active_serial and any(i.get("task_id") == task_id for i in active_serial.get("items", [])[active_serial.get("cursor", 0):]):
+                raise HTTPException(409, "FISSION_TASK_ALREADY_QUEUED：该任务已在串行队列等待执行")
+
+            def commit(current):
+                live_task = find(current, "tasks", task_id)
+                if live_task.get("status") != "COMPLETED":
+                    raise HTTPException(409, "FISSION_TASK_STATE_CHANGED：任务状态在检查期间发生变化")
+                live_person = find(current, "assets", person["id"])
+                live_source = find(current, "assets", source["id"])
+                live_prod = live_task.setdefault("context", {}).setdefault("production", {})
+                new_round = int(live_prod.get("fission_round") or 1) + 1
+                new_gen = int(live_prod.get("compose_generation") or 1) + 1
+                stamp = now()
+                live_prod["fission_round"] = new_round
+                live_prod["compose_generation"] = new_gen
+                live_prod.pop("waiting", None)
+                live_prod.pop("background_sequence_failure", None)
+                live_prod.pop("background_skips", None)
+                live_prod.setdefault("fission_history", []).append({
+                    "fission_round": new_round,
+                    "compose_generation": new_gen,
+                    "trigger_asset_id": asset_id,
+                    "person_asset_id": live_person["id"],
+                    "started_at": stamp,
+                })
+                live_task.update(status="COLLECTED", current_stage="prompt", progress=0, updated_at=stamp)
+                policy = live_prod.get("videofusion_policy") or {}
+                receipt_id = policy.get("approval_version_id")
+                manual_review_id = (live_prod.get("manual_person_review") or {}).get("review_id")
+                if receipt_id and self._automatic_videofusion_receipt_valid(current, live_task, live_person, live_source, receipt_id=receipt_id):
+                    queue_id, created = self._enqueue_person_auto_in_state(
+                        current, task_id, live_person["id"], live_source["id"],
+                        automatic_videofusion_receipt_id=receipt_id, fission_round=new_round)
+                elif manual_review_id:
+                    queue_id, created = self._enqueue_person_auto_in_state(
+                        current, task_id, live_person["id"], live_source["id"],
+                        manual_review_id=manual_review_id, fission_round=new_round)
+                else:
+                    raise HTTPException(409, "FISSION_PERSON_AUTHORIZATION_MISSING：当前纯人像缺少有效的生产授权回执")
+                audit(current, "production.fission_started", queue_id,
+                      json.dumps({"fission_round": new_round, "compose_generation": new_gen,
+                                  "trigger_asset_id": asset_id, "person_asset_id": live_person["id"]},
+                                 ensure_ascii=False), task_id)
+                return new_round, new_gen, queue_id, created
+
+            new_round, new_gen, queue_id, created = await asyncio.to_thread(self.repository.mutate, commit)
+            if created:
+                self._schedule_person_serial_resume(queue_id)
+            return {
+                "task_id": task_id,
+                "asset_id": asset_id,
+                "person_asset_id": person["id"],
+                "fission_round": new_round,
+                "compose_generation": new_gen,
+                "person_serial_queue_id": queue_id,
+                "accepted": True,
+                "status": "QUEUED",
+                "route": self.workflow_route(task_id, "background"),
+                "message": f"已复用纯人像（免重抠）开启第 {new_round} 轮全维度裂变（20 组全新背景 + 20 张全新人脸）。",
+            }
+
     def _allow_duplicate_billing(self) -> bool:
         return bool(getattr(self.settings, "allow_duplicate_billing", False))
 
@@ -1314,7 +1416,7 @@ class ProductionService:
         return marker.get("mode") == "LOCAL_MANUAL_ONLY" and marker.get("person_asset_id") == person_id
 
     def _enqueue_person_auto_in_state(self, state, task_id, person_id, source_id, *, manual_review_id=None, ordinary_review_id=None,
-                                      automatic_videofusion_receipt_id=None):
+                                      automatic_videofusion_receipt_id=None, fission_round=1):
         """Record newly accepted person once, within the acceptance transaction.
 
         Old approved assets are never scanned into production.  Admission and
@@ -1353,11 +1455,15 @@ class ProductionService:
         elif not self._automatic_videofusion_receipt_valid(state, task, person, source,
                                                             receipt_id=automatic_videofusion_receipt_id):
             raise HTTPException(409, 'PERSON_AUTO_VIDEOfusion_RECEIPT_CHANGED')
+        target_round = int(fission_round or 1)
         groups = [g for owner in state.get('tasks', [])
                   for g in owner.get('context', {}).get('person_serial_queues', [])]
         for group in groups:
+            if group.get('status') == 'CANCELLED':
+                continue
             for item in group.get('items', []):
                 if (item.get('task_id') == task_id and item.get('person_asset_id') == person_id
+                        and int(item.get('fission_round') or 1) == target_round
                         and (manual_review_id and item.get('manual_review_id') == manual_review_id
                              or ordinary_review_id and item.get('ordinary_review_id') == ordinary_review_id
                              or automatic_videofusion_receipt_id
@@ -1369,7 +1475,8 @@ class ProductionService:
                 'manual_review_id':manual_review_id, 'ordinary_review_id':ordinary_review_id,
                 'automatic_videofusion_receipt_id':automatic_videofusion_receipt_id,
                 'initial_batch_id':production.get('batch_id'),
-                'auto_queued_at':now()}
+                'auto_queued_at':now(),
+                **({'fission_round': target_round} if target_round > 1 else {})}
         if active:
             existing_idx = next(
                 (idx for idx in range(active.get('cursor', 0), len(active.get('items', [])))
@@ -2074,6 +2181,35 @@ class ProductionService:
         if group['cursor'] == len(group['items']):
             group['status'] = 'COMPLETED'
         audit(state, 'production.person_serial_completed', group['id'], message, task['id'])
+
+    def _release_serial_quality_blocked(self, task_id, person, quality):
+        """Advance an automatic serial queue past a permanent geometry FAIL so later tasks do not starve."""
+        if not quality or quality.get("status") != "FAIL":
+            return
+        def change(state):
+            group = self._serial_active(state)
+            if not group or not group.get("automatic"):
+                return
+            items = group.get("items") or []
+            cursor = group.get("cursor", 0)
+            if cursor >= len(items) or items[cursor].get("task_id") != task_id or items[cursor].get("person_asset_id") != person.get("id"):
+                return
+            task = find(state, "tasks", task_id)
+            policy = task.get("context", {}).get("production", {}).get("videofusion_policy", {})
+            if policy.get("schema") != AUTOMATIC_POLICY_SCHEMA:
+                return
+            group.setdefault("skipped", []).append({
+                "task_id": task_id,
+                "person_asset_id": person["id"],
+                "reason": "VIDEOFUSION_PERSON_QUALITY_NOT_PASS",
+                "at": now(),
+            })
+            group["cursor"] = cursor + 1
+            if group["cursor"] >= len(items):
+                group["status"] = "COMPLETED"
+            audit(state, "production.person_serial_quality_skipped", group["id"],
+                  "当前自动抠像质检未通过；已保留失败记录并释放串行队列推进下一条", task_id)
+        self.repository.mutate(change)
 
     def _serial_complete(self, task_id, person, evidence, *, skipped_ordinals=()):
         state = self.repository.state()
@@ -7072,6 +7208,7 @@ class ProductionService:
                 verified_quality = await asyncio.to_thread(self._resolved_person_quality, task_id, person)
             if not await asyncio.to_thread(self._videofusion_person_quality_accepted, task_id, person, verified_quality):
                 self._wait(task_id, "VIDEOFUSION_PERSON_QUALITY_NOT_PASS", "quality", "人物 Alpha 质检未通过或结果未知；保留记录，停止背景生产。")
+                await asyncio.to_thread(self._release_serial_quality_blocked, task_id, person, verified_quality)
                 return
         saved_prompts = {row.get("ordinal"): row for row in self._prompts_for_context(task) if row["status"] == "READY"}
         if set(saved_prompts) != set(range(1, 21)):
@@ -7263,10 +7400,12 @@ class ProductionService:
 
     def _prompts_for_context(self, task):
         state = self.repository.state()
+        round_no = int(task.get("context", {}).get("production", {}).get("fission_round") or 1)
         # Prompt rows are normal production records.  Historic local-cutout
         # context must neither filter them nor be used to rebuild a second
         # background path.
-        return [row for row in state["prompts"] if row["task_id"] == task["id"]]
+        return [row for row in state["prompts"]
+                if row["task_id"] == task["id"] and int(row.get("fission_round") or 1) == round_no]
 
     async def _saved_context(self, task):
         task_id = task["id"]
@@ -7887,10 +8026,12 @@ class ProductionService:
                          if stage in {"prompt", "background"} else None)
         automatic_authorization = authorization if authorization and authorization.get("automatic_videofusion") else None
         allow_dup = self._allow_duplicate_billing()
+        fission_round = int(find(self.repository.state(), "tasks", task_id).get("context", {}).get("production", {}).get("fission_round") or 1)
         context = {**context,
                    "allow_duplicate_billing": allow_dup,
                    "external_budget_required": automatic_authorization is None,
-                   "external_budget_root": str(self.settings.storage_root)}
+                   "external_budget_root": str(self.settings.storage_root),
+                   **({"fission_round": fission_round} if fission_round > 1 else {})}
         if automatic_authorization is not None:
             context["automatic_videofusion_authorization"] = automatic_authorization
         names = stage_requirements(stage, videofusion=self.videofusion_composition,
@@ -8080,6 +8221,7 @@ class ProductionService:
                 or context.get("external_budget_required") is not False):
             raise HTTPException(409, "VIDEOFUSION_AUTOMATIC_RECEIPT_CHANGED")
         prompt_id = prompt.get("id") if isinstance(prompt, dict) else None
+        round_no = int(task.get("context", {}).get("production", {}).get("fission_round") or 1)
         request = {"schema": "factory.videofusion-automatic-external-request.v1",
                    "authorization_id": authorization["authorization_id"],
                    "policy_id": authorization["policy_id"],
@@ -8088,7 +8230,8 @@ class ProductionService:
                    "task_id": task["id"], "person_asset_id": authorization["person_asset_id"],
                    "source_asset_id": authorization["source_asset_id"],
                    "source_sha256": authorization["source_sha256"],
-                   "stage": stage, "prompt_id": prompt_id}
+                   "stage": stage, "prompt_id": prompt_id,
+                   **({"fission_round": round_no} if round_no > 1 else {})}
         request_key = hashlib.sha256(json.dumps(request, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         production = task["context"].setdefault("production", {})
         requests = production.setdefault("automatic_external_requests", [])
@@ -8207,7 +8350,8 @@ class ProductionService:
         # former cutout-generation value is retained only in historical task
         # documents and must never influence a runnable directory or cache.
         generation = task["context"]["production"].get("compose_generation", 1)
-        cache_scope = "shared" if stage in {"prompt", "background"} else f"v{generation}"
+        round_no = int(task["context"]["production"].get("fission_round") or 1)
+        cache_scope = (f"r{round_no}" if round_no > 1 else "shared") if stage in {"prompt", "background"} else f"v{generation}"
         directory = Path(paths["metadata"]) / "production" / cache_scope / stage
         if prompt:
             directory = directory / prompt["fingerprint"]
@@ -8225,7 +8369,8 @@ class ProductionService:
             state["runs"].append({"id": run_id, "task_id": task_id, "stage": stage, "provider": provider, "status": "running",
                 "progress": 0, "logs": [], "created_at": now(), "started_at": now(), "retry_count": retry,
                 "idempotency_key": f"{task_id}:{stage}:" + hashlib.sha256(json.dumps({"context": context,
-                    "generation": generation, "prompt": prompt.get("fingerprint") if prompt else None}, sort_keys=True, default=str).encode()).hexdigest(),
+                    "generation": generation, "prompt": prompt.get("fingerprint") if prompt else None,
+                    **({"fission_round": round_no} if round_no > 1 else {})}, sort_keys=True, default=str).encode()).hexdigest(),
                 "last_heartbeat": now()})
         self.repository.mutate(begin)
         self._item_update(batch_id, task_id, "RUNNING", stage)
@@ -8426,14 +8571,19 @@ class ProductionService:
     def _register_prompt(self, task, record, run_id):
         fingerprint = hashlib.sha256(json.dumps({key: record.get(key) for key in ("cache_identity", "id", "prompt", "negative_prompt")}, sort_keys=True).encode()).hexdigest()
         def change(state):
-            existing = next((row for row in state["prompts"] if row["task_id"] == task["id"] and row.get("fingerprint") == fingerprint), None)
+            live_task = find(state, "tasks", task["id"])
+            round_no = int(live_task.get("context", {}).get("production", {}).get("fission_round") or 1)
+            existing = next((row for row in state["prompts"]
+                             if row["task_id"] == task["id"] and row.get("fingerprint") == fingerprint
+                             and int(row.get("fission_round") or 1) == round_no), None)
             if existing:
                 return
             identifier = new_id("prompt")
             state["prompts"].append({"id": identifier, "task_id": task["id"], "prompt": record["prompt"],
                 "negative_prompt": record["negative_prompt"], "provider": "chatgpt_rpa", "scene_type": record.get("scene", record.get("scene_type", "")),
                 "style": "", "lighting": "", "color": "", "aspect_ratio": "9:16", "created_at": now(), "ordinal": int(record["id"][2:]),
-                "status": record.get("status", "READY"), "processing_run_id": run_id, "fingerprint": fingerprint})
+                "status": record.get("status", "READY"), "processing_run_id": run_id, "fingerprint": fingerprint,
+                **({"fission_round": round_no} if round_no > 1 else {})})
         self.repository.mutate(change)
 
     async def _quality(self, batch_id, task_id, person, composition=None):
@@ -8495,6 +8645,9 @@ class ProductionService:
         if person:
             values["person_asset_id"] = person.get("id")
             values["alpha_sha256"] = person.get("legacy_reference", {}).get("alpha_sha256")
+        round_no = int(task["context"].get("production", {}).get("fission_round") or 1)
+        if round_no > 1:
+            values["fission_round"] = round_no
         if kind == "compose":
             values["generation"] = task["context"].get("production", {}).get("compose_generation", 1)
             fs_token = self._compose_faceswap_token(task, person, prompt_id, state=state)

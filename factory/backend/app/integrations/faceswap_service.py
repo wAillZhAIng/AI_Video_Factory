@@ -500,13 +500,13 @@ class FaceSwapService:
         generation = task.get("context", {}).get("production", {}).get("compose_generation", 1)
         seed_raw = hashlib.sha256(f"{task['id']}:{person['id']}:{generation}:{ordinal}".encode()).hexdigest()[:8]
         seed = (int(seed_raw, 16) % 900_000) + 100
-        # Collect target embeddings already generated for earlier ordinals of the same person & generation so all 20 auto faces differ.
+        # Collect target embeddings already generated across all rounds/ordinals of this person so every fission round stays distinct.
         exclude_paths = []
         for asset in state.get("assets", []):
             if asset.get("task_id") != task["id"] or asset.get("type") != "compose":
                 continue
             ref = asset.get("legacy_reference") or {}
-            if ref.get("person_asset_id") != person["id"] or ref.get("compose_generation", 1) != generation:
+            if ref.get("person_asset_id") != person["id"]:
                 continue
             emb_path = ref.get("target_embedding_path")
             if emb_path and Path(emb_path).is_file():

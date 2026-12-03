@@ -47,3 +47,28 @@ class SourceQueueGuards:
                    any(str(row.get(field) or "").upper().startswith("UNKNOWN_EXTERNAL")
                        for field in ("status", "error_code"))
                    for row in state["runs"])
+
+    @staticmethod
+    def batch_busy_for_task(batch, task_id):
+        """Return True iff *batch* still actively owns *task_id*.
+
+        A multi-task collector batch often stays ``RUNNING`` or ``PAUSED`` while
+        other URLs remain uncollected. Once an individual task has left the
+        active collector state (e.g. ``stage`` in ``collector``/``review`` with
+        status ``WAITING_REVIEW``, ``COLLECTED``, etc.), that batch must not
+        block the operator from sending the verified source video to JianyingPro
+        cutout or automatic handoff.
+        """
+        status = batch.get("status")
+        if status not in {"QUEUED", "RUNNING", "PAUSED"}:
+            return False
+        if status == "RUNNING" and batch.get("active_task_id") == task_id:
+            return True
+        items = [item for item in batch.get("items", []) if item.get("task_id") == task_id]
+        if items:
+            return any(
+                item.get("status") in {"QUEUED", "RUNNING", "CREATED", "PAUSED"}
+                or item.get("stage") not in {"collector", "review", None, ""}
+                for item in items
+            )
+        return task_id in batch.get("task_ids", [])
