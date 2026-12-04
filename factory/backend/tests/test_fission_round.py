@@ -228,6 +228,84 @@ class FissionRoundTests(unittest.TestCase):
         from app.schemas import PromptView
         PromptView.model_validate(r2_prompts[0])
 
+    def test_retry_failed_compose_preserves_compose_generation(self):
+        from app.config import Settings
+        from app.integrations.production_service import ProductionService, stage_requirements
+
+        class MemoryRepo:
+            def __init__(self, state):
+                self._state = state
+            def state(self):
+                return self._state
+            def mutate(self, fn):
+                return fn(self._state)
+
+        class FakeReadiness:
+            async def check(self, refresh=True, stage=None, task_id=None):
+                names = stage_requirements(stage, videofusion=True, jianying=True)
+                return {"ready": True, "checks": [{"name": n, "status": "READY"} for n in names]}
+
+        task = {
+            "id": "tsk-retry-1",
+            "execution_mode": "integration",
+            "status": "FAILED",
+            "current_stage": "compose",
+            "context": {
+                "production": {
+                    "fission_round": 2,
+                    "compose_generation": 2,
+                    "current_person_asset_id": "ast-p-1",
+                }
+            },
+        }
+        state = {
+            "tasks": [task],
+            "assets": [
+                {"id": "ast-s-1", "task_id": "tsk-retry-1", "type": "source", "registry_status": "registered", "sha256": "s1"},
+                {"id": "ast-p-1", "task_id": "tsk-retry-1", "type": "person", "registry_status": "registered", "sha256": "p1"},
+            ],
+            "prompts": [],
+            "runs": [],
+            "batches": [],
+            "stages": [],
+            "audits": [],
+            "reviews": [],
+            "quality_assessments": [],
+        }
+        svc = ProductionService.__new__(ProductionService)
+        svc.repository = MemoryRepo(state)
+        svc.settings = Settings()
+        svc.start_lock = asyncio.Lock()
+        svc.readiness = FakeReadiness()
+        svc.videofusion_composition = True
+        svc.jianying_cutout_only = True
+        svc._history_guard = lambda **kw: None
+        svc._serial_guard = lambda *a, **kw: None
+        svc._serial_active = lambda st: None
+        svc.policy = lambda: {"auto_advance": True}
+        svc._validate_start = lambda st, tids, retry, stage, pid, paid: None
+
+        # 1) Mid-round FAILED resume at stage="compose" must keep compose_generation=2 (no re-compose of BG01..BG13)
+        res = asyncio.run(svc.start(["tsk-retry-1"], retry=True, stage="compose"))
+        self.assertTrue(res["accepted"])
+        self.assertEqual(task["context"]["production"]["compose_generation"], 2)
+
+        # 2) Rejected review retry at stage="compose" MUST bump compose_generation 2 -> 3
+        state["batches"].clear()
+        task["status"] = "FAILED"
+        task["context"]["production"]["rejected_review"] = {"review_id": "rev-1"}
+        res2 = asyncio.run(svc.start(["tsk-retry-1"], retry=True, stage="compose"))
+        self.assertTrue(res2["accepted"])
+        self.assertEqual(task["context"]["production"]["compose_generation"], 3)
+        self.assertNotIn("rejected_review", task["context"]["production"])
+
+        # 3) Explicit retry of an already COMPLETED task at stage="compose" MUST bump 3 -> 4
+        state["batches"].clear()
+        task["status"] = "COMPLETED"
+        res3 = asyncio.run(svc.start(["tsk-retry-1"], retry=True, stage="compose"))
+        self.assertTrue(res3["accepted"])
+        self.assertEqual(task["context"]["production"]["compose_generation"], 4)
+
 
 if __name__ == "__main__":
     unittest.main()

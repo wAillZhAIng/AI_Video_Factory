@@ -120,6 +120,38 @@ class LogicTests(unittest.TestCase):
         k2 = _analysis_cache_key("a" * 64, cfg, 2)
         self.assertNotEqual(k1, k2)
 
+    def test_synthesize_uses_relaxed_fallback_when_strict_yaw_fails(self):
+        import tempfile
+        from types import SimpleNamespace
+        from unittest import mock
+        import cv2
+        import face_synthesizer as fs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            cfg = {"face_retries": 6, "max_host_similarity": 0.35, "library_dedup_similarity": 0.55}
+
+            def fake_gen(_cfg, _prompt, _seed, out_path):
+                img = np.zeros((128, 128, 3), dtype=np.uint8)
+                cv2.rectangle(img, (20, 20), (100, 100), (200, 200, 200), 2)
+                cv2.line(img, (20, 20), (100, 100), (255, 255, 255), 1)
+                cv2.imwrite(str(out_path), img)
+
+            # yaw=15.0 fails strict (12.0) but passes relaxed (20.0)
+            face = SimpleNamespace(yaw=15.0, bbox=(10, 10, 110, 110), kps=np.zeros((5, 2), dtype=np.float32))
+            detector = lambda _img: [face]
+            attributes = lambda _img, _kps: ("female", "20-29")
+            embedder = lambda _img, _kps: unit(0, 1, 0, 0)
+
+            with mock.patch.object(fs, "generate_image", side_effect=fake_gen):
+                result = fs.synthesize(
+                    cfg, "MX", "female", "20s", 100, work,
+                    detector, embedder, attributes,
+                    host_embedding=unit(1, 0, 0, 0),
+                )
+            self.assertEqual(result["attempts"], 5)
+            self.assertTrue(Path(result["path"]).is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

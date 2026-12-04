@@ -6812,9 +6812,10 @@ class ProductionService:
                     production["automatic"] = stage is None or bool(self.policy()["auto_advance"])
                     production["policy_snapshot"] = self.policy()
                     production.pop("waiting", None)
-                    if retry and stage == "compose" and production.get("rejected_review"):
+                    rejected = bool(production.get("rejected_review"))
+                    if retry and stage == "compose" and rejected:
                         production.setdefault("rejected_review_history", []).append(production.pop("rejected_review"))
-                    if retry and stage == "compose":
+                    if retry and stage == "compose" and (rejected or task.get("status") == "COMPLETED"):
                         production["compose_generation"] = production.get("compose_generation", 1) + 1
                     task.update(status="QUEUED", updated_at=now())
                     present = {row["name"] for row in current["stages"] if row["task_id"] == task_id}

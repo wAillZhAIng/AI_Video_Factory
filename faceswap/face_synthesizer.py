@@ -146,15 +146,25 @@ def synthesize(config: dict, country: str, gender: str, bucket_group: str, seed:
     dedup_sim = float(config.get("library_dedup_similarity", 0.55))
     retries = max(1, int(config["face_retries"]))
     fallback = None
+    relaxed_fallback = None
+    relax_accept_from = max(4, retries // 2)
     for attempt in range(retries):
-        candidate_seed = int(seed) + attempt * 17
-        prompt = build_prompt(country, gender, bucket_group, variant_idx=candidate_seed, style_prompt=style_prompt)
+        candidate_seed = int(seed) + (attempt * 17 if attempt < 6 else attempt * 1009)
+        prompt = build_prompt(country, gender, bucket_group, variant_idx=candidate_seed + attempt, style_prompt=style_prompt)
         path = workdir / f"target_face_{candidate_seed}.png"
         generate_image(config, prompt, candidate_seed, path)
         image = cv2.imread(str(path))
-        ok, last, info = verify(image, gender, detector, attributes)
-        if not ok or info is None:
+        if image is None or image.size == 0:
+            last = "unreadable"
             continue
+        ok, last, info = verify(image, gender, detector, attributes)
+        relaxed = False
+        if not ok or info is None:
+            r_ok, _, r_info = verify(image, gender, detector, attributes, max_yaw=20.0, min_sharpness=20.0)
+            if not r_ok or r_info is None:
+                continue
+            info = r_info
+            relaxed = True
         embedding = embedder(image, info["face"].kps).astype(np.float32)
         diverse, score = passes_similarity(
             embedding, host_embedding=host_embedding, exclude_embeddings=exclude_embeddings,
@@ -162,11 +172,19 @@ def synthesize(config: dict, country: str, gender: str, bucket_group: str, seed:
         )
         candidate = {"path": str(path), "seed": candidate_seed, "prompt": prompt, "attempts": attempt + 1,
                      "embedding": embedding, "max_similarity": round(float(score), 4)}
-        if diverse:
-            return candidate
-        last = f"too_similar:{score:.3f}"
-        if fallback is None or score < fallback["max_similarity"]:
-            fallback = candidate
+        if not relaxed:
+            if diverse:
+                return candidate
+            last = f"too_similar:{score:.3f}"
+            if fallback is None or score < fallback["max_similarity"]:
+                fallback = candidate
+        else:
+            if diverse and attempt >= relax_accept_from:
+                return candidate
+            if relaxed_fallback is None or score < relaxed_fallback["max_similarity"]:
+                relaxed_fallback = candidate
     if fallback is not None:
         return fallback
+    if relaxed_fallback is not None:
+        return relaxed_fallback
     raise RuntimeError("FACESWAP_FACE_GATE_FAILED:" + last)
