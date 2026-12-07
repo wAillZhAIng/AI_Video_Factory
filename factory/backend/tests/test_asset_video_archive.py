@@ -86,3 +86,32 @@ class AssetVideoArchiveTests(unittest.TestCase):
         with self.assertLogs("app.integrations.asset_video_archive", level="WARNING"):
             self.assertEqual(archive.reconcile()["final"], 0)
         self.assertEqual(target.read_bytes(), b"modified file")
+
+    def test_deleted_or_moved_archive_file_is_not_recreated_and_slot_is_preserved(self):
+        self.asset("clip1", "compose", "2026-11-18T12:00:00Z", b"first")
+        self.asset("clip2", "compose", "2026-11-18T13:00:00Z", b"second")
+        archive = self.archive()
+        self.assertEqual(archive.reconcile(), {"compose": 2, "final": 0})
+        first_archived = self.root / "合成视频/2026-11-18/0001.mp4"
+        second_archived = self.root / "合成视频/2026-11-18/0002.mp4"
+        self.assertTrue(first_archived.is_file())
+        self.assertTrue(second_archived.is_file())
+
+        # User cuts/moves or deletes 0001.mp4 out of ~/video/合成视频/
+        first_archived.unlink()
+        self.registry.content.reset_mock()
+
+        # Reconcile (even on a fresh instance after restart) must NOT recreate 0001.mp4
+        self.assertEqual(self.archive().reconcile(), {"compose": 1, "final": 0})
+        self.assertFalse(first_archived.exists())
+        self.assertTrue(second_archived.is_file())
+        self.registry.content.assert_not_called()
+        self.assertIsNone(self.archive().archive_path_for(self.assets[0]))
+        self.assertFalse(first_archived.exists())
+
+        # Newly created video must take 0003.mp4 (never reusing 0001.mp4)
+        self.asset("clip3", "compose", "2026-11-18T14:00:00Z", b"third")
+        self.assertEqual(self.archive().reconcile(), {"compose": 2, "final": 0})
+        self.assertFalse(first_archived.exists())
+        self.assertEqual((self.root / "合成视频/2026-11-18/0003.mp4").read_bytes(), b"third")
+        self.registry.content.assert_called_once_with("clip3")

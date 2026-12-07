@@ -99,47 +99,63 @@ class AssetVideoArchive:
                     if path.stem.isascii() and path.stem.isdecimal())
         sequence = max(used, default=0)
         planned = {}
-        added = False
+        dirty = False
         for created, asset_id, suffix, digest, size in entries:
             old = names.get(asset_id)
             if old is None:
                 sequence += 1
-            receipt = {"filename": old["filename"] if old else f"{sequence:04d}{suffix}",
-                       "created_at": created.isoformat(), "sha256": digest, "size": size}
+            identity = {"filename": old["filename"] if old else f"{sequence:04d}{suffix}",
+                        "created_at": created.isoformat(), "sha256": digest, "size": size}
             if old is None:
-                names[asset_id] = receipt
-                added = True
-            elif old != receipt:
+                names[asset_id] = dict(identity)
+                dirty = True
+            elif any(old.get(key) != identity[key] for key in identity):
                 self._warn(asset_id, ValueError("asset identity changed after archive numbering"))
                 continue
-            planned[asset_id] = receipt
-        if added:
+            planned[asset_id] = names[asset_id]
+        if dirty:
             # Save the numbers before copying so retries and restarts fill the
             # original slots, even if a file was unavailable during this pass.
-            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.receipts, delete=False) as writer:
-                temporary = Path(writer.name)
-                try:
-                    json.dump(names, writer, ensure_ascii=False, indent=2)
-                    writer.flush()
-                    os.fsync(writer.fileno())
-                    temporary.replace(index)
-                finally:
-                    temporary.unlink(missing_ok=True)
+            self._write_index(index, names)
 
         archived = 0
+        published_dirty = False
         for asset_id, receipt in planned.items():
             try:
-                self._archive_file(asset_id, folder / receipt["filename"], receipt)
+                status = self._archive_file(asset_id, folder / receipt["filename"], receipt)
             except (OSError, ValueError, HTTPException) as exc:
                 self._warn(asset_id, exc)
             else:
                 self._reported.discard(asset_id)
-                archived += 1
+                if status == "published":
+                    if not receipt.get("published_at"):
+                        receipt["published_at"] = datetime.now(timezone.utc).isoformat()
+                        published_dirty = True
+                    archived += 1
+        if published_dirty:
+            self._write_index(index, names)
         return archived
+
+    def _write_index(self, index, names):
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.receipts, delete=False) as writer:
+            temporary = Path(writer.name)
+            try:
+                json.dump(names, writer, ensure_ascii=False, indent=2)
+                writer.flush()
+                os.fsync(writer.fileno())
+                temporary.replace(index)
+            finally:
+                temporary.unlink(missing_ok=True)
 
     def _archive_file(self, asset_id, target, receipt):
         digest, size = receipt["sha256"], receipt["size"]
         if not target.exists() and not target.is_symlink():
+            if receipt.get("published_at"):
+                # One-time export semantics: once an archived file was already
+                # published and verified, cutting/moving/deleting it from the
+                # user's video folder must not resurrect a duplicate copy.
+                self._verified.pop(target, None)
+                return "removed_after_publish"
             source, _ = self.registry.content(asset_id)
             with tempfile.TemporaryDirectory(prefix=".archive-", dir=target.parent) as directory:
                 partial = Path(directory) / target.name
@@ -162,6 +178,7 @@ class AssetVideoArchive:
             if file_hash(target) != digest:
                 raise ValueError("archive hash conflicts with its asset receipt")
             self._verified[target] = stamp
+        return "published"
 
     def archive_path_for(self, asset, *, reconcile_if_missing=True):
         """Return the unified YYYY-MM-DD archived video path for a compose/final asset."""
@@ -182,20 +199,21 @@ class AssetVideoArchive:
         def _lookup():
             index = self.receipts / f"{kind}-{day}.json"
             if not index.is_file() or index.is_symlink():
-                return None
+                return None, False
             names = json.loads(index.read_text(encoding="utf-8"))
             receipt = names.get(asset["id"]) if isinstance(names, dict) else None
             if not isinstance(receipt, dict) or not receipt.get("filename"):
-                return None
+                return None, False
+            published = bool(receipt.get("published_at"))
             candidate = (self.root / FOLDERS[kind] / day.strftime("%Y-%m-%d") / receipt["filename"]).resolve()
             if not candidate.is_relative_to(self.root.resolve()) or candidate.is_symlink() or not candidate.is_file():
-                return None
-            return candidate
+                return None, published
+            return candidate, published
 
-        found = _lookup()
-        if found is None and reconcile_if_missing:
+        found, published = _lookup()
+        if found is None and not published and reconcile_if_missing:
             self.reconcile()
-            found = _lookup()
+            found, _ = _lookup()
         return found
 
     def _warn(self, key, exc):

@@ -36,6 +36,7 @@ from core import (  # noqa: E402
 )
 from face_synthesizer import synthesize  # noqa: E402
 from models import missing  # noqa: E402
+from video_variations import VideoVariationRenderer, build_variation_plan  # noqa: E402
 
 
 def _sha256_file(path: Path) -> str:
@@ -350,6 +351,24 @@ def render_swapped_background(request: dict, config: dict) -> dict:
     bg_bgr = _prepare_background(bg_path, source_width, source_height)
     bg_u16 = bg_bgr.astype(np.uint16)
 
+    variation_plan = build_variation_plan(
+        request,
+        frame_count=frame_count,
+        fps=float(rate),
+        source_width=source_width,
+        source_height=source_height,
+        width=width,
+        height=height,
+    )
+    variation_renderer = VideoVariationRenderer(
+        variation_plan,
+        source_width=source_width,
+        source_height=source_height,
+        width=width,
+        height=height,
+        bg_bgr=bg_bgr,
+    )
+
     swapper = Swapper(config)
     enhancer = Enhancer(config) if config.get("enhancer_enabled") else None
     enhancer_blend = float(config.get("enhancer_blend", 0.55))
@@ -445,10 +464,12 @@ def render_swapped_background(request: dict, config: dict) -> dict:
             if frame_swapped:
                 stats["swapped"] += 1
 
+            fg, alpha = variation_renderer.apply_foreground(fg, alpha)
             a3 = alpha[..., None].astype(np.uint16)
             comp = ((bg_u16 * (255 - a3) + fg.astype(np.uint16) * a3 + 127) // 255).astype(np.uint8)
             if resize_out:
                 comp = cv2.resize(comp, (width, height), interpolation=cv2.INTER_LANCZOS4)
+            comp = variation_renderer.apply_composite(comp, i)
             enc_proc.stdin.write(np.ascontiguousarray(comp).tobytes())
     finally:
         for p in (rgb_proc, alpha_proc):
@@ -485,6 +506,7 @@ def render_swapped_background(request: dict, config: dict) -> dict:
         "swap_coverage_ratio": coverage,
         "stats": stats,
         "faces": [{k: v for k, v in t.items() if k != "embedding"} for t in targets],
+        "video_variations": variation_plan,
         "config": {
             "swapper_model": config["swapper_model"],
             "swap_passes": int(config["swap_passes"]),

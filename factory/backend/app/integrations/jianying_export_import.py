@@ -120,21 +120,36 @@ class JianyingExportPersonImporter:
     async def _execute(self, task_id, run_id, command, directory):
         await asyncio.to_thread(self._phase, task_id, run_id, "VERIFYING")
         loop = asyncio.get_running_loop()
+        event_lock, event_futures = asyncio.Lock(), []
+
+        async def persist_event(value):
+            async with event_lock:
+                await self.production._process_event(task_id, run_id, "person", value)
 
         def callback(value):
-            asyncio.run_coroutine_threadsafe(
-                self.production._process_event(task_id, run_id, "person", value), loop
-            ).result(timeout=30)
+            # Never block the subprocess reader thread waiting on the main
+            # event loop: a transient SQLite/API spike must not raise
+            # TimeoutError and SIGKILL a healthy ffmpeg/evidence worker.
+            event_futures.append(
+                asyncio.run_coroutine_threadsafe(persist_event(dict(value)), loop)
+            )
 
-        process = await asyncio.to_thread(
-            self.runner.run,
-            command,
-            cwd=self.settings.storage_root.resolve(),
-            log_dir=directory / "logs",
-            timeout_s=self.settings.legacy_video_timeout_seconds,
-            on_event=callback,
-            cancel_event=self.cancels.get(run_id),
-        )
+        try:
+            process = await asyncio.to_thread(
+                self.runner.run,
+                command,
+                cwd=self.settings.storage_root.resolve(),
+                log_dir=directory / "logs",
+                timeout_s=self.settings.legacy_video_timeout_seconds,
+                on_event=callback,
+                cancel_event=self.cancels.get(run_id),
+            )
+        finally:
+            if event_futures:
+                await asyncio.gather(
+                    *(asyncio.wrap_future(future) for future in event_futures),
+                    return_exceptions=True,
+                )
         await asyncio.to_thread(
             self.repository.mutate,
             lambda state: find(state, "runs", run_id).update(
@@ -150,7 +165,16 @@ class JianyingExportPersonImporter:
             raise HTTPException(422, "JIANYING_EXPORT_IMPORT_PROCESS_FAILED")
         return process
 
+    @staticmethod
+    def _failure_text(failure):
+        if not failure:
+            return None
+        detail = getattr(failure, "detail", None)
+        text = str(detail if detail is not None else failure).strip()
+        return (f"{type(failure).__name__}: {text}" if text else type(failure).__name__)[:2000]
+
     def _finish(self, task_id, run_id, *, failure=None):
+        failure_text = self._failure_text(failure)
         def change(state):
             run = find(state, "runs", run_id)
             run.update(
@@ -158,7 +182,7 @@ class JianyingExportPersonImporter:
                 finished_at=now(),
                 progress=100 if not failure else run["progress"],
                 error_code="JIANYING_EXPORT_IMPORT_FAILED" if failure else None,
-                error_message=str(failure)[:2000] if failure else None,
+                error_message=failure_text,
                 resource_info={**run.get("resource_info", {}),
                                "jianying_export_import_phase": "FAILED" if failure else "READY"},
             )
@@ -174,7 +198,7 @@ class JianyingExportPersonImporter:
             task_stage(state, task_id, "person").update(
                 status="failed" if failure else "success",
                 end_time=now(),
-                error=str(failure)[:2000] if failure else None,
+                error=failure_text,
             )
 
         self.repository.mutate(change)

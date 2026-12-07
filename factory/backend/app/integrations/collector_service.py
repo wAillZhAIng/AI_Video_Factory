@@ -313,12 +313,18 @@ class CollectorService:
         self.active[run_id] = stop
         await self.hub.broadcast(ProductionEvent(type="STAGE_STARTED", task_id=task_id, run_id=run_id, stage="collector", status="COLLECTING", message="真实搜索全部结果，逐视频建立正常任务"))
         loop = asyncio.get_running_loop()
+        event_lock, event_futures = asyncio.Lock(), []
+        async def persist_event(event):
+            async with event_lock:
+                await self._event(task_id, run_id, event)
         def callback(event):
-            asyncio.run_coroutine_threadsafe(self._event(task_id, run_id, event), loop).result(timeout=30)
+            event_futures.append(asyncio.run_coroutine_threadsafe(persist_event(dict(event)), loop))
         process = {}
         try:
             self._history_guard(await asyncio.to_thread(self.repository.state), task_id)
             result = await self.adapter.discover(context, on_event=callback, cancel_event=stop, run_id=run_id)
+            if event_futures:
+                await asyncio.gather(*(asyncio.wrap_future(future) for future in event_futures), return_exceptions=True)
             process = result.pop("_process", {})
             if result.get("status") != "READY":
                 code = result.get("error_code") or "SEARCH_ERROR"
