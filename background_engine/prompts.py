@@ -75,7 +75,7 @@ def _vision_configuration(config: dict) -> tuple[str, str, str, float]:
     base = str(config.get("prompt_api_base_url", "")).strip().rstrip("/")
     model = str(config.get("prompt_api_model", "")).strip()
     key_env = str(config.get("prompt_api_key_env", "VIDEO_AUTO_PROMPT_API_KEY")).strip()
-    timeout = float(config.get("prompt_request_timeout_s", 120))
+    timeout = float(config.get("prompt_request_timeout_s", 300))
     parsed = urllib.parse.urlsplit(base)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.query:
         raise RuntimeError("vision_prompt_api_base_url_invalid")

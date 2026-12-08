@@ -14,7 +14,7 @@ prompt_api_base_url: ""
 prompt_api_model: qwen3.5-omni-plus
 prompt_api_key: ""
 prompt_api_key_env: VIDEO_AUTO_PROMPT_API_KEY
-prompt_request_timeout_s: 120
+prompt_request_timeout_s: 300
 prompt_sample_frames: 9
 prompt_sample_width: 384
 prompt_temperature: 0.8
