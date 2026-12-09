@@ -52,8 +52,23 @@ class VideoVariationTests(unittest.TestCase):
             if plan["letter_watermark"] is not None:
                 wm = plan["letter_watermark"]
                 self.assertAlmostEqual(wm["opacity"], 0.02)
-                self.assertGreaterEqual(len(wm["patches"]), 2)
-                self.assertLessEqual(len(wm["patches"]), 3)
+                self.assertTrue(wm["continuous"])
+                segs = wm["segments"]
+                self.assertGreaterEqual(len(segs), 2)
+                self.assertEqual(segs[0]["start_frame"], 0)
+                self.assertEqual(segs[-1]["end_frame"], 900)
+                prev_zones = None
+                for idx, seg in enumerate(segs):
+                    self.assertGreaterEqual(seg["duration_s"], 2.95)
+                    self.assertLessEqual(seg["duration_s"], 6.05)
+                    self.assertGreaterEqual(len(seg["patches"]), 2)
+                    self.assertLessEqual(len(seg["patches"]), 3)
+                    cur_zones = {p["zone_index"] for p in seg["patches"]}
+                    if prev_zones is not None:
+                        self.assertTrue(cur_zones.isdisjoint(prev_zones))
+                    if idx + 1 < len(segs):
+                        self.assertEqual(seg["end_frame"], segs[idx + 1]["start_frame"])
+                    prev_zones = cur_zones
 
         self.assertEqual(seen_combos, {c for c, _ in NON_EMPTY_COMBOS})
         self.assertEqual(seen_fx, set(TIMED_FX_TYPES))
@@ -155,6 +170,43 @@ class VideoVariationTests(unittest.TestCase):
             self.assertGreater(int((diff > 0).sum()), 100)
             # 2% opacity should remain subtle (<= 6/255 delta)
             self.assertLessEqual(int(diff.max()), 6)
+
+    def test_rotating_watermark_switches_positions_every_3_to_6_seconds_without_gaps(self):
+        w, h = 540, 960
+        frame_count, fps = 900, 60.0  # 15 seconds
+        # Force a plan containing letter_watermark by picking a matching seed/ordinal
+        wm_plan = None
+        for ordinal in range(1, 30):
+            candidate = build_variation_plan(
+                {"task_id": "rot", "prompt_id": f"p-{ordinal}", "ordinal": ordinal, "background_sha256": f"{ordinal:064x}"},
+                frame_count=frame_count, fps=fps, source_width=w, source_height=h, width=w, height=h,
+            )
+            if candidate["letter_watermark"] is not None:
+                wm_plan = {**candidate, "person_tilt": None, "timed_fx": None}
+                break
+        self.assertIsNotNone(wm_plan)
+        segs = wm_plan["letter_watermark"]["segments"]
+        self.assertEqual(segs[0]["start_frame"], 0)
+        self.assertEqual(segs[-1]["end_frame"], frame_count)
+
+        bg = np.full((h, w, 3), 120, dtype=np.uint8)
+        renderer = VideoVariationRenderer(wm_plan, source_width=w, source_height=h, width=w, height=h, bg_bgr=bg)
+
+        seg_masks = []
+        for seg in segs:
+            mid = (seg["start_frame"] + seg["end_frame"]) // 2
+            for f_idx in (seg["start_frame"], mid, seg["end_frame"] - 1):
+                out = renderer.apply_composite(bg, f_idx)
+                diff = np.abs(out.astype(np.int16) - bg.astype(np.int16))
+                self.assertGreater(int((diff > 0).sum()), 100, f"missing watermark at frame {f_idx}")
+                self.assertLessEqual(int(diff.max()), 6)
+            seg_masks.append((np.abs(renderer.apply_composite(bg, mid).astype(np.int16) - bg.astype(np.int16)) > 0)[..., 0])
+
+        for i in range(len(seg_masks) - 1):
+            # Adjacent segments must not keep the watermark in the exact same pixels
+            overlap = int(np.logical_and(seg_masks[i], seg_masks[i + 1]).sum())
+            area = int(seg_masks[i].sum())
+            self.assertLess(overlap, area * 0.25, "adjacent watermark segments did not rotate positions")
 
     def test_short_video_clamps_timed_fx_safely(self):
         plan = build_variation_plan(

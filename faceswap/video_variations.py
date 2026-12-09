@@ -4,7 +4,8 @@ Randomly combines three independent, product-safe visual variations per clip
 (guaranteed at least one variation active per clip, zero manual toggles):
 1. ``person_tilt``: Foreground-only ±3° tilt (background remains level, zero black corners).
 2. ``timed_fx``: Short random-duration (2.0–4.5s) smoothstep visual effect window.
-3. ``letter_watermark``: ~2% opacity random alphanumeric watermark patches.
+3. ``letter_watermark``: ~2% opacity random alphanumeric watermark patches
+   continuously active from start to end, swapping positions every 3–6 seconds.
 """
 from __future__ import annotations
 
@@ -43,14 +44,17 @@ TIMED_FX_TYPES: tuple[str, ...] = (
 # Unambiguous uppercase letters + digits for random watermarks.
 WATERMARK_ALPHABET = "".join(c for c in (string.ascii_uppercase + string.digits) if c not in "O0I1")
 
-# Six peripheral zones (x_min, x_max, y_min, y_max) avoiding the central face/chest band.
+# Eight peripheral zones (x_min, x_max, y_min, y_max) avoiding the central face/chest band.
+# Having >= 6+ zones lets consecutive 2–3 patch segments switch to completely disjoint zones.
 WATERMARK_ZONES: tuple[tuple[float, float, float, float], ...] = (
-    (0.05, 0.36, 0.05, 0.17),  # upper-left
-    (0.62, 0.94, 0.05, 0.17),  # upper-right
-    (0.04, 0.25, 0.38, 0.56),  # mid-left
-    (0.74, 0.95, 0.38, 0.56),  # mid-right
-    (0.05, 0.38, 0.80, 0.94),  # lower-left
-    (0.60, 0.94, 0.80, 0.94),  # lower-right
+    (0.05, 0.32, 0.05, 0.16),  # upper-left
+    (0.37, 0.63, 0.04, 0.14),  # upper-center
+    (0.68, 0.94, 0.05, 0.16),  # upper-right
+    (0.04, 0.23, 0.36, 0.56),  # mid-left
+    (0.77, 0.95, 0.36, 0.56),  # mid-right
+    (0.05, 0.33, 0.82, 0.94),  # lower-left
+    (0.37, 0.63, 0.84, 0.95),  # lower-center
+    (0.67, 0.94, 0.82, 0.94),  # lower-right
 )
 
 
@@ -190,23 +194,70 @@ def build_variation_plan(
             "params": fx_params,
         }
 
-    if "letter_watermark" in chosen_set:
+    if "letter_watermark" in chosen_set and frame_count > 0 and fps > 0:
         patch_count = rng.randint(2, 3)
-        zones = rng.sample(WATERMARK_ZONES, k=patch_count)
-        patches = []
-        for x0, x1, y0, y1 in zones:
-            token_len = rng.randint(4, 7)
-            text = "".join(rng.choice(WATERMARK_ALPHABET) for _ in range(token_len))
-            patches.append({
-                "text": text,
-                "x_ratio": round(rng.uniform(x0, x1), 4),
-                "y_ratio": round(rng.uniform(y0, y1), 4),
-                "angle_deg": round(rng.uniform(-15.0, 15.0), 1),
-                "scale_factor": round(rng.uniform(0.85, 1.2), 2),
+        tokens = [
+            "".join(rng.choice(WATERMARK_ALPHABET) for _ in range(rng.randint(4, 7)))
+            for _ in range(patch_count)
+        ]
+        total_s = frame_count / float(fps)
+        segments: list[dict[str, Any]] = []
+        cur_s = 0.0
+        cur_frame = 0
+        prev_zone_indices: set[int] = set()
+        all_zone_indices = list(range(len(WATERMARK_ZONES)))
+
+        while cur_frame < frame_count:
+            remaining_s = max(0.0, total_s - cur_s)
+            if total_s < 3.0 or remaining_s <= 6.0:
+                end_s = round(total_s, 3)
+                end_frame = frame_count
+            elif remaining_s < 9.0:
+                # Split remaining [6.0, 9.0) into two valid 3.0–6.0s segments.
+                dur_s = rng.uniform(3.0, min(6.0, remaining_s - 3.0))
+                end_s = round(cur_s + dur_s, 3)
+                end_frame = min(frame_count - 1, max(cur_frame + 1, int(round(end_s * fps))))
+            else:
+                dur_s = rng.uniform(3.0, 6.0)
+                end_s = round(cur_s + dur_s, 3)
+                end_frame = min(frame_count - 1, max(cur_frame + 1, int(round(end_s * fps))))
+
+            candidate_zones = [idx for idx in all_zone_indices if idx not in prev_zone_indices]
+            if len(candidate_zones) < patch_count:
+                candidate_zones = all_zone_indices
+            chosen_zones = rng.sample(candidate_zones, k=patch_count)
+            prev_zone_indices = set(chosen_zones)
+
+            seg_patches = []
+            for text, z_idx in zip(tokens, chosen_zones):
+                x0, x1, y0, y1 = WATERMARK_ZONES[z_idx]
+                seg_patches.append({
+                    "text": text,
+                    "zone_index": z_idx,
+                    "x_ratio": round(rng.uniform(x0, x1), 4),
+                    "y_ratio": round(rng.uniform(y0, y1), 4),
+                    "angle_deg": round(rng.uniform(-15.0, 15.0), 1),
+                    "scale_factor": round(rng.uniform(0.85, 1.2), 2),
+                })
+
+            actual_start_s = round(cur_frame / float(fps), 3)
+            actual_end_s = round(end_frame / float(fps), 3)
+            segments.append({
+                "start_s": actual_start_s,
+                "end_s": actual_end_s,
+                "duration_s": round(actual_end_s - actual_start_s, 3),
+                "start_frame": cur_frame,
+                "end_frame": end_frame,
+                "patches": seg_patches,
             })
+            cur_frame = end_frame
+            cur_s = end_frame / float(fps)
+
         plan["letter_watermark"] = {
             "opacity": 0.02,
-            "patches": patches,
+            "switch_interval_s": [3.0, 6.0],
+            "continuous": True,
+            "segments": segments,
         }
 
     return plan
@@ -255,7 +306,7 @@ class VideoVariationRenderer:
                     self.width, self.height, params.get("corner", "top_left"), params.get("hue", "amber")
                 )
 
-        self._wm_rois: list[tuple[int, int, int, int, np.ndarray, np.ndarray]] = []
+        self._wm_segments: list[tuple[int, int, list[tuple[int, int, int, int, np.ndarray, np.ndarray]]]] = []
         wm_cfg = plan.get("letter_watermark")
         if wm_cfg:
             bg_ref = None
@@ -265,7 +316,17 @@ class VideoVariationRenderer:
                     if (bg_bgr.shape[1], bg_bgr.shape[0]) != (self.width, self.height)
                     else bg_bgr
                 )
-            self._wm_rois = self._build_watermark_rois(wm_cfg, self.width, self.height, bg_ref)
+            opacity = float(wm_cfg.get("opacity", 0.02))
+            segments = wm_cfg.get("segments")
+            if segments:
+                for seg in segments:
+                    rois = self._build_watermark_rois(seg.get("patches") or [], opacity, self.width, self.height, bg_ref)
+                    if rois:
+                        self._wm_segments.append((int(seg["start_frame"]), int(seg["end_frame"]), rois))
+            elif wm_cfg.get("patches"):
+                rois = self._build_watermark_rois(wm_cfg["patches"], opacity, self.width, self.height, bg_ref)
+                if rois:
+                    self._wm_segments.append((0, 1 << 60, rois))
 
     @staticmethod
     def _build_vignette(width: int, height: int) -> np.ndarray:
@@ -296,17 +357,17 @@ class VideoVariationRenderer:
 
     @staticmethod
     def _build_watermark_rois(
-        wm_cfg: dict[str, Any],
+        patches: list[dict[str, Any]],
+        opacity: float,
         width: int,
         height: int,
         bg_ref: np.ndarray | None,
     ) -> list[tuple[int, int, int, int, np.ndarray, np.ndarray]]:
-        opacity = float(wm_cfg.get("opacity", 0.02))
         short_side = min(width, height)
         base_scale = max(0.35, short_side / 1080.0)
         rois: list[tuple[int, int, int, int, np.ndarray, np.ndarray]] = []
 
-        for patch in wm_cfg.get("patches") or []:
+        for patch in patches:
             text = str(patch["text"])
             font_scale = max(0.35, base_scale * float(patch.get("scale_factor", 1.0)))
             thickness = max(1, int(round(2.4 * base_scale)))
@@ -376,14 +437,21 @@ class VideoVariationRenderer:
             if w > 0.0:
                 out = self._apply_timed_fx(out, frame_idx, w)
 
-        if self._wm_rois:
+        active_rois = self._watermark_rois_for_frame(frame_idx)
+        if active_rois:
             if out is frame:
                 out = frame.copy()
-            for y0, y1, x0, x1, a3, color in self._wm_rois:
+            for y0, y1, x0, x1, a3, color in active_rois:
                 roi = out[y0:y1, x0:x1].astype(np.float32)
                 blended = roi * (1.0 - a3) + color * a3
                 out[y0:y1, x0:x1] = np.clip(np.rint(blended), 0, 255).astype(np.uint8)
         return out
+
+    def _watermark_rois_for_frame(self, frame_idx: int) -> list[tuple[int, int, int, int, np.ndarray, np.ndarray]] | None:
+        for start_f, end_f, rois in self._wm_segments:
+            if start_f <= frame_idx < end_f:
+                return rois
+        return self._wm_segments[-1][2] if self._wm_segments else None
 
     def _apply_timed_fx(self, frame: np.ndarray, frame_idx: int, w: float) -> np.ndarray:
         fx_type = self._fx_cfg["effect"]
