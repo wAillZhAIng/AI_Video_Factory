@@ -35,6 +35,8 @@ class VideoVariationTests(unittest.TestCase):
             enabled = tuple(plan["enabled_modules"])
             self.assertGreaterEqual(len(enabled), 1)
             self.assertLessEqual(len(enabled), 3)
+            self.assertIn("letter_watermark", enabled)
+            self.assertIsNotNone(plan["letter_watermark"])
             seen_combos.add(enabled)
             if plan["person_tilt"] is not None:
                 angle = plan["person_tilt"]["angle_deg"]

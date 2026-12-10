@@ -515,14 +515,49 @@ def unresolved_business_tickets(storage_root, *, allowed_system_presubmit=None, 
             if not path.name.endswith('.claim.json'):
                 continue
             match = re.fullmatch(r'([a-f0-9]{32})(?:\.(download-recovery(?:-[a-f0-9]{12}|-ack-frame|-ack-rebind)?|send-recovery-[a-f0-9]{12}|presubmit-recovery(?:-[a-f0-9]{12})?))?\.claim\.json', path.name)
-            if not match or match.group(1) not in tickets:
+            if not match:
                 return 'RPA_QUEUE_IDENTITY_INVALID'
             execution_id, suffix = match.groups()
-            ticket, request_path = tickets[execution_id]
             claim = json.loads(path.read_text())
-            if (claim.get('identity') != ticket['identity'] or claim.get('execution_id') != execution_id
-                    or Path(claim.get('request_path', '')).resolve() != request_path):
-                return 'RPA_QUEUE_IDENTITY_INVALID'
+            if execution_id in tickets:
+                ticket, request_path = tickets[execution_id]
+                if (claim.get('identity') != ticket['identity'] or claim.get('execution_id') != execution_id
+                        or Path(claim.get('request_path', '')).resolve() != request_path):
+                    return 'RPA_QUEUE_IDENTITY_INVALID'
+            else:
+                # A superseded attempt whose ticket was cleaned up when a later
+                # attempt completed in the same job directory may leave a
+                # historical recovery claim. Accept it only when its archived
+                # request matches verbatim and the directory's active response
+                # is already completed.
+                req_path = Path(claim.get('request_path', ''))
+                if (claim.get('execution_id') != execution_id
+                        or not re.fullmatch(r'[a-f0-9]{64}', str(claim.get('identity', '')))
+                        or req_path.is_symlink()
+                        or not req_path.resolve().is_relative_to(output.resolve())
+                        or req_path.name != 'background_image_request.json'
+                        or not req_path.is_file()):
+                    return 'RPA_QUEUE_IDENTITY_INVALID'
+                cur_req = json.loads(req_path.read_text())
+                cur_resp_path = req_path.parent / 'rpa_response.json'
+                if cur_resp_path.is_symlink() or not cur_resp_path.is_file():
+                    return 'RPA_QUEUE_IDENTITY_INVALID'
+                cur_resp = json.loads(cur_resp_path.read_text())
+                if (cur_resp.get('status') != 'completed'
+                        or cur_resp.get('execution_id') != cur_req.get('execution_id')
+                        or cur_resp.get('identity') != cur_req.get('identity')):
+                    return 'RPA_QUEUE_IDENTITY_INVALID'
+                archived_match = False
+                for attempt_file in req_path.parent.glob('background_image_request_attempt_*.json'):
+                    if attempt_file.is_symlink() or not attempt_file.is_file():
+                        continue
+                    archived_req = json.loads(attempt_file.read_text())
+                    if (archived_req.get('execution_id') == execution_id
+                            and archived_req.get('identity') == claim.get('identity')):
+                        archived_match = True
+                        break
+                if not archived_match:
+                    return 'RPA_QUEUE_IDENTITY_INVALID'
             if suffix:
                 expected_action = ('resume_download_only' if suffix.startswith('download-recovery') else
                                    'resume_send_only' if suffix.startswith('send-recovery') else 'resume_before_submit')

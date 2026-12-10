@@ -52,11 +52,13 @@ def bound_download_proof(settings, state, task, run, *, for_skip=False):
         sidecar=json.loads((request_path.parent/'background_image.json').read_text())
         if sidecar.get('app_id') != config.get('rpa_app_id') or sidecar.get('instruction') != request.get('instruction'):
             return None
+        fission_round = int(context.get('fission_round') or 1)
+        round_suffix = f"\n（第{fission_round}轮裂变新背景）" if fission_round > 1 else ""
         expected_instruction = (f"请直接生成一张背景图片，单张静态实景摄影图，用于{context['country']}市场的"
             f"{context['keyword']}产品人像视频背景。画幅比例 {media['width']}:{media['height']}。"
             "画面中不要出现人物、手、产品、包装、品牌Logo、水印或文字；中央留出人物位置。"
             "不要生成视频、拼图或多张图片。场景要求：\n" + job['prompt'] +
-            "\n避免以下内容：\n" + job['negative_prompt'])
+            "\n避免以下内容：\n" + job['negative_prompt'] + round_suffix)
         if request['instruction'] != expected_instruction:
             return None
         if for_skip:

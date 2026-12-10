@@ -1,11 +1,12 @@
 """Fully automatic randomized video variation engine for stream_compose.
 
-Randomly combines three independent, product-safe visual variations per clip
-(guaranteed at least one variation active per clip, zero manual toggles):
-1. ``person_tilt``: Foreground-only ±3° tilt (background remains level, zero black corners).
-2. ``timed_fx``: Short random-duration (2.0–4.5s) smoothstep visual effect window.
-3. ``letter_watermark``: ~2% opacity random alphanumeric watermark patches
-   continuously active from start to end, swapping positions every 3–6 seconds.
+Always applies the continuous 3–6s rotating 2% opacity random alphanumeric
+watermark across the entire clip, and randomly layers foreground-only tilt
+and/or a short timed visual effect (zero manual toggles):
+1. ``letter_watermark`` (ALWAYS ON): ~2% opacity random alphanumeric watermark
+   patches continuously active from start to end, swapping positions every 3–6s.
+2. ``person_tilt`` (random): Foreground-only ±3° tilt (background stays level).
+3. ``timed_fx`` (random): Short random-duration (2.0–4.5s) smoothstep visual FX.
 """
 from __future__ import annotations
 
@@ -20,13 +21,10 @@ import numpy as np
 
 SCHEMA_VERSION = "video_variations.v1"
 
-# All 7 non-empty combinations of the 3 modules; weights favor rich multi-effect
-# combinations while still covering every single-effect and triple-effect combo.
+# Every clip MUST carry the continuous 3–6s rotating 2% opacity watermark,
+# randomly combined with person_tilt and/or timed_fx.
 NON_EMPTY_COMBOS: tuple[tuple[tuple[str, ...], float], ...] = (
-    (("person_tilt",), 1.0),
-    (("timed_fx",), 1.0),
     (("letter_watermark",), 1.0),
-    (("person_tilt", "timed_fx"), 1.5),
     (("person_tilt", "letter_watermark"), 1.5),
     (("timed_fx", "letter_watermark"), 1.5),
     (("person_tilt", "timed_fx", "letter_watermark"), 1.5),
