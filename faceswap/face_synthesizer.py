@@ -1,6 +1,8 @@
 """Generate diverse frontal target faces or verify manually uploaded library portraits."""
 from __future__ import annotations
 
+import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -83,6 +85,85 @@ def generate_image(config: dict, prompt: str, seed: int, output: Path) -> None:
         raise RuntimeError("FACESWAP_FACE_GENERATION_FAILED: " + (result.stderr or result.stdout)[-600:])
 
 
+_DEFAULT_GENERATE_IMAGE = generate_image
+
+
+class _MfluxWorker:
+    """One warm child process reused across retries; exits on close so Metal memory is fully freed."""
+
+    def __init__(self, config: dict):
+        self.config = config
+        self.proc = subprocess.Popen(
+            [sys.executable, "-B", str(Path(__file__).resolve()), "--mflux-worker", "--model", str(config["mflux_model"])],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1,
+        )
+        ready = self._read()
+        if not ready.get("ready"):
+            self.close()
+            raise RuntimeError("FACESWAP_MFLUX_WORKER_NOT_READY")
+
+    def _read(self) -> dict:
+        line = self.proc.stdout.readline() if self.proc.stdout else ""
+        if not line:
+            raise RuntimeError("FACESWAP_MFLUX_WORKER_EXITED")
+        return json.loads(line)
+
+    def generate(self, prompt: str, seed: int, output: Path) -> None:
+        request = {"prompt": prompt, "seed": int(seed), "width": int(self.config["mflux_size"]),
+                   "height": int(self.config["mflux_size"]), "steps": int(self.config["mflux_steps"]), "output": str(output)}
+        try:
+            self.proc.stdin.write(json.dumps(request) + "\n")
+            self.proc.stdin.flush()
+            reply = self._read()
+        except (OSError, ValueError) as exc:
+            raise RuntimeError("FACESWAP_MFLUX_WORKER_IO_FAILED: " + str(exc)) from exc
+        if not reply.get("ok") or not output.is_file():
+            raise RuntimeError("FACESWAP_FACE_GENERATION_FAILED: " + str(reply.get("error", ""))[-600:])
+
+    def close(self) -> None:
+        proc = self.proc
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        if proc.stdout:
+            proc.stdout.close()
+
+
+def _worker_main(model_name: str) -> int:
+    proto_fd = os.dup(1)
+    os.dup2(2, 1)  # stray library stdout must never corrupt the JSON-lines protocol
+    proto = os.fdopen(proto_fd, "w", buffering=1)
+    from mflux.models.common.config.model_config import ModelConfig
+    from mflux.models.z_image.variants.z_image import ZImage
+
+    model = ZImage(model_config=ModelConfig.from_name(model_name, base_model=None))
+    proto.write(json.dumps({"ready": True}) + "\n")
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+            image = model.generate_image(seed=int(req["seed"]), prompt=req["prompt"], width=int(req["width"]),
+                                         height=int(req["height"]), num_inference_steps=int(req["steps"]))
+            image.save(path=req["output"])
+            proto.write(json.dumps({"ok": True}) + "\n")
+        except Exception as exc:  # noqa: BLE001 - report to parent, keep serving
+            proto.write(json.dumps({"ok": False, "error": str(exc)[-600:]}) + "\n")
+    return 0
+
+
 def verify(image: np.ndarray, gender: str | None, detector: Detector, attributes: Attributes,
            *, max_yaw: float = 12.0, min_sharpness: float = 40.0):
     faces = detector(image)
@@ -148,43 +229,68 @@ def synthesize(config: dict, country: str, gender: str, bucket_group: str, seed:
     fallback = None
     relaxed_fallback = None
     relax_accept_from = max(4, retries // 2)
-    for attempt in range(retries):
-        candidate_seed = int(seed) + (attempt * 17 if attempt < 6 else attempt * 1009)
-        prompt = build_prompt(country, gender, bucket_group, variant_idx=candidate_seed + attempt, style_prompt=style_prompt)
-        path = workdir / f"target_face_{candidate_seed}.png"
-        generate_image(config, prompt, candidate_seed, path)
-        image = cv2.imread(str(path))
-        if image is None or image.size == 0:
-            last = "unreadable"
-            continue
-        ok, last, info = verify(image, gender, detector, attributes)
-        relaxed = False
-        if not ok or info is None:
-            r_ok, _, r_info = verify(image, gender, detector, attributes, max_yaw=20.0, min_sharpness=20.0)
-            if not r_ok or r_info is None:
+    workdir.mkdir(parents=True, exist_ok=True)
+    worker = None
+    use_warm_worker = generate_image is _DEFAULT_GENERATE_IMAGE and bool(config.get("mflux_model"))
+    try:
+        for attempt in range(retries):
+            candidate_seed = int(seed) + (attempt * 17 if attempt < 6 else attempt * 1009)
+            prompt = build_prompt(country, gender, bucket_group, variant_idx=candidate_seed + attempt, style_prompt=style_prompt)
+            path = workdir / f"target_face_{candidate_seed}.png"
+            if use_warm_worker and worker is None:
+                try:
+                    worker = _MfluxWorker(config)
+                except (OSError, RuntimeError, ValueError):
+                    use_warm_worker = False
+            if worker is not None:
+                try:
+                    worker.generate(prompt, candidate_seed, path)
+                except RuntimeError:
+                    worker.close()
+                    worker, use_warm_worker = None, False
+                    generate_image(config, prompt, candidate_seed, path)
+            else:
+                generate_image(config, prompt, candidate_seed, path)
+            image = cv2.imread(str(path))
+            if image is None or image.size == 0:
+                last = "unreadable"
                 continue
-            info = r_info
-            relaxed = True
-        embedding = embedder(image, info["face"].kps).astype(np.float32)
-        diverse, score = passes_similarity(
-            embedding, host_embedding=host_embedding, exclude_embeddings=exclude_embeddings,
-            max_host_similarity=max_host, dedup_similarity=dedup_sim,
-        )
-        candidate = {"path": str(path), "seed": candidate_seed, "prompt": prompt, "attempts": attempt + 1,
-                     "embedding": embedding, "max_similarity": round(float(score), 4)}
-        if not relaxed:
-            if diverse:
-                return candidate
-            last = f"too_similar:{score:.3f}"
-            if fallback is None or score < fallback["max_similarity"]:
-                fallback = candidate
-        else:
-            if diverse and attempt >= relax_accept_from:
-                return candidate
-            if relaxed_fallback is None or score < relaxed_fallback["max_similarity"]:
-                relaxed_fallback = candidate
+            ok, last, info = verify(image, gender, detector, attributes)
+            relaxed = False
+            if not ok or info is None:
+                r_ok, _, r_info = verify(image, gender, detector, attributes, max_yaw=20.0, min_sharpness=20.0)
+                if not r_ok or r_info is None:
+                    continue
+                info = r_info
+                relaxed = True
+            embedding = embedder(image, info["face"].kps).astype(np.float32)
+            diverse, score = passes_similarity(
+                embedding, host_embedding=host_embedding, exclude_embeddings=exclude_embeddings,
+                max_host_similarity=max_host, dedup_similarity=dedup_sim,
+            )
+            candidate = {"path": str(path), "seed": candidate_seed, "prompt": prompt, "attempts": attempt + 1,
+                         "embedding": embedding, "max_similarity": round(float(score), 4)}
+            if not relaxed:
+                if diverse:
+                    return candidate
+                last = f"too_similar:{score:.3f}"
+                if fallback is None or score < fallback["max_similarity"]:
+                    fallback = candidate
+            else:
+                if diverse and attempt >= relax_accept_from:
+                    return candidate
+                if relaxed_fallback is None or score < relaxed_fallback["max_similarity"]:
+                    relaxed_fallback = candidate
+    finally:
+        if worker is not None:
+            worker.close()
     if fallback is not None:
         return fallback
     if relaxed_fallback is not None:
         return relaxed_fallback
     raise RuntimeError("FACESWAP_FACE_GATE_FAILED:" + last)
+
+
+if __name__ == "__main__":
+    if "--mflux-worker" in sys.argv:
+        sys.exit(_worker_main(sys.argv[sys.argv.index("--model") + 1]))

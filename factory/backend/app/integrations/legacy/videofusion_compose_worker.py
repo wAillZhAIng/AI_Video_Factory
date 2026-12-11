@@ -120,7 +120,8 @@ def verified_import_evidence(context, person, reference, manifest, manifest_path
                 or reference["time_mapping_sha256"] != manifest["time_mapping_sha256"]):
             return False
         recipe = read_bound_json(manifest["workflow_path"], "import_recipe.json", manifest["workflow_sha256"])
-        if recipe.get("schema") != "factory.manual-import.v1" or recipe.get("videofusion_exported_tracks_reused") is not True:
+        if (recipe.get("schema") not in {"factory.manual-import.v1", "factory.jianying-export-import.v1"}
+                or recipe.get("videofusion_exported_tracks_reused") is not True):
             return False
         frames = media["frame_count"]
         for recorded in (manifest["media"], manifest["rgb_media"], manifest["alpha_media"]):

@@ -6,7 +6,7 @@ providers: auto                 # auto = CoreML then CPU; cpu = CPU only
 mflux_model: filipstrand/Z-Image-Turbo-mflux-4bit
 mflux_command: mflux-generate-z-image-turbo
 mflux_steps: 8
-mflux_size: 768
+mflux_size: 512
 swapper_model: hyperswap_1a_256
 enhancer_enabled: false
 enhancer_blend: 0.55

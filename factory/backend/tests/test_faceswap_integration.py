@@ -293,6 +293,59 @@ class SourceQueueDirectDispatchTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ComposeWorkerSchemeATests(unittest.TestCase):
+    def _import_evidence_fixture(self, storage: Path, recipe_schema: str):
+        directory = storage / "person"
+        directory.mkdir()
+        fps, frames = 30.0, 3
+        timestamps = [i / fps for i in range(frames)]
+        recipe = directory / "import_recipe.json"
+        recipe.write_text(json.dumps({"schema": recipe_schema, "videofusion_exported_tracks_reused": True}))
+        hashes = directory / "frame_hashes.json"
+        hashes.write_text(json.dumps({"algorithm": "sha256", "rgb_pixel_format": "rgb48le", "alpha_pixel_format": "gray16le",
+                                      "rgb": ["a" * 64] * frames, "alpha": ["b" * 64] * frames}))
+        mapping = directory / "time_mapping.json"
+        mapping.write_text(json.dumps({"source_sha256": "r" * 64, "normalized_frame_timestamps_s": timestamps,
+                                       "alpha_frame_timestamps_s": timestamps, "original_frame_timestamps_s": timestamps}))
+        manifest_path = directory / "videofusion_manifest.json"
+        media = {"frame_count": frames, "width": 8, "height": 8, "fps": fps, "codec": "ffv1", "pix_fmt": "gbrp16le",
+                 "audio": []}
+        alpha_media = {**media, "pix_fmt": "gray16le", "audio": []}
+        manifest = {
+            "schema": "factory.foreground.v1", "status": "READY", "workflow_source": "videofusion_studio",
+            "task_id": "tsk-x", "context_id": "ctx-x", "alpha_mode": "straight",
+            "presentation_timestamps_verified": True,
+            "videofusion_handoff": {"input_rgb_sha256": "r" * 64, "input_alpha_sha256": "s" * 64},
+            "workflow_path": str(recipe), "workflow_sha256": sha(recipe.read_bytes()),
+            "frame_hashes_sha256": sha(hashes.read_bytes()), "time_mapping_sha256": sha(mapping.read_bytes()),
+            "media": media, "rgb_media": media, "alpha_media": alpha_media,
+        }
+        person = {"source_system": "VideoFusionStudio", "sha256": "r" * 64}
+        reference = {"full_decode_verified": True, "alpha_sha256": "s" * 64,
+                     "workflow_sha256": manifest["workflow_sha256"],
+                     "frame_hashes_sha256": manifest["frame_hashes_sha256"],
+                     "time_mapping_sha256": manifest["time_mapping_sha256"],
+                     "frame_hashes_path": str(hashes), "time_mapping_path": str(mapping)}
+        context = {"task_id": "tsk-x", "context_id": "ctx-x"}
+        return context, person, reference, manifest, manifest_path, media
+
+    def test_verified_import_evidence_accepts_jianying_export_import_recipe(self):
+        for schema, expected in (("factory.jianying-export-import.v1", True), ("factory.manual-import.v1", True),
+                                 ("factory.unknown.v1", False)):
+            with self.subTest(schema=schema), tempfile.TemporaryDirectory() as tmp:
+                storage = Path(tmp).resolve()
+                context, person, reference, manifest, manifest_path, media = self._import_evidence_fixture(storage, schema)
+                self.assertIs(compose_worker.verified_import_evidence(
+                    context, person, reference, manifest, manifest_path, media, storage), expected)
+
+    def test_verified_import_evidence_still_rejects_tampered_hashes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = Path(tmp).resolve()
+            context, person, reference, manifest, manifest_path, media = self._import_evidence_fixture(
+                storage, "factory.jianying-export-import.v1")
+            Path(reference["frame_hashes_path"]).write_text(json.dumps({"algorithm": "sha256"}))
+            self.assertFalse(compose_worker.verified_import_evidence(
+                context, person, reference, manifest, manifest_path, media, storage))
+
     def test_production_context_preserves_faceswap_payload(self):
         from app.integrations.production_contracts import ProductionContext
         sample = {

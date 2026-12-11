@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parent
 DEFAULTS = {
     "enabled": True, "models_dir": "models", "temp_dir": "", "providers": "auto",
     "mflux_model": "filipstrand/Z-Image-Turbo-mflux-4bit", "mflux_command": "mflux-generate-z-image-turbo",
-    "mflux_steps": 8, "mflux_size": 768, "swapper_model": "hyperswap_1a_256", "enhancer_enabled": False,
+    "mflux_steps": 8, "mflux_size": 512, "swapper_model": "hyperswap_1a_256", "enhancer_enabled": False,
     "enhancer_blend": 0.55, "reference_similarity": 0.40, "cluster_similarity": 0.45,
     "multi_host_mode": "primary_only", "occlusion_full_visible": 0.50, "occlusion_skip_visible": 0.32,
     "yaw_fade_start_deg": 50.0, "yaw_fade_end_deg": 65.0, "mask_blur": 0.12, "sample_interval_s": 0.25,

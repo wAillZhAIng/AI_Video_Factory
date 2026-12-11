@@ -120,6 +120,48 @@ class LogicTests(unittest.TestCase):
         k2 = _analysis_cache_key("a" * 64, cfg, 2)
         self.assertNotEqual(k1, k2)
 
+    def test_mflux_default_size_is_512(self):
+        self.assertEqual(load_config("/nonexistent/config.yaml")["mflux_size"], 512)
+
+    def test_roi_blend_matches_full_frame_blend(self):
+        import cv2
+        from stream_compose import _blend_roi, _face_roi_bounds, _roi_matrix
+
+        rng = np.random.default_rng(7)
+        w, h = 400, 600
+        fg = rng.integers(0, 255, (h, w, 3), dtype=np.uint8)
+        swapped = rng.integers(0, 255, (256, 256, 3), dtype=np.uint8)
+        base = box_mask(256, 0.12)
+        matrix = np.array([[0.62, 0.05, 100.0], [-0.05, 0.62, 180.0]], np.float32)
+        full_mask = cv2.warpAffine(base * 0.9, matrix, (w, h), flags=cv2.INTER_LINEAR)
+        full_patch = cv2.warpAffine(swapped, matrix, (w, h), flags=cv2.INTER_LINEAR)
+        m3 = full_mask[..., None]
+        expected = np.clip(fg * (1.0 - m3) + full_patch * m3, 0, 255).astype(np.uint8)
+
+        bounds = _face_roi_bounds(matrix, w, h)
+        self.assertIsNotNone(bounds)
+        size = (bounds[2] - bounds[0], bounds[3] - bounds[1])
+        shifted = _roi_matrix(matrix, bounds)
+        roi_mask = cv2.warpAffine(base * 0.9, shifted, size, flags=cv2.INTER_LINEAR)
+        roi_patch = cv2.warpAffine(swapped, shifted, size, flags=cv2.INTER_LINEAR)
+        out = fg.copy()
+        _blend_roi(out, roi_patch, roi_mask[..., None], bounds)
+        self.assertLessEqual(int(np.abs(out.astype(int) - expected.astype(int)).max()), 1)
+        self.assertIsNone(_face_roi_bounds(np.array([[1, 0, 5000.0], [0, 1, 5000.0]], np.float32), w, h))
+
+    def test_encode_cmd_videotoolbox_and_software_fallback(self):
+        from fractions import Fraction
+        from stream_compose import _build_encode_cmd
+
+        hw = _build_encode_cmd(1080, 1920, Fraction(60, 1), 3416, 18, "out.mp4", use_videotoolbox=True)
+        self.assertIn("h264_videotoolbox", hw)
+        self.assertEqual(hw[hw.index("-q:v") + 1], "68")
+        self.assertEqual(hw[hw.index("-bf") + 1], "0")
+        self.assertIn("yuv420p", hw)
+        sw = _build_encode_cmd(1080, 1920, Fraction(60, 1), 3416, 18, "out.mp4", use_videotoolbox=False)
+        self.assertIn("libx264", sw)
+        self.assertNotIn("h264_videotoolbox", sw)
+
     def test_synthesize_uses_relaxed_fallback_when_strict_yaw_fails(self):
         import tempfile
         from types import SimpleNamespace

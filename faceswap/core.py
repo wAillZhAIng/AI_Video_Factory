@@ -23,11 +23,16 @@ FACE_REGIONS = (1, 2, 3, 4, 5, 10, 11, 12, 13)  # skin, brows, eyes, nose, mouth
 
 
 class Net:
-    def __init__(self, name: str, config: dict):
+    def __init__(self, name: str, config: dict, *, coreml_mlprogram: bool = False):
         path = str(model_path(name, config))
         wanted = ["CPUExecutionProvider"]
         if config.get("providers", "auto") == "auto" and "CoreMLExecutionProvider" in ort.get_available_providers():
-            wanted = ["CoreMLExecutionProvider", "CPUExecutionProvider"]
+            if coreml_mlprogram:
+                # MLProgram+CPUAndGPU is ~3.4x faster for the swapper; other models (e.g. bisenet) abort under it.
+                wanted = [("CoreMLExecutionProvider", {"ModelFormat": "MLProgram", "MLComputeUnits": "CPUAndGPU"}),
+                          "CPUExecutionProvider"]
+            else:
+                wanted = ["CoreMLExecutionProvider", "CPUExecutionProvider"]
         options = ort.SessionOptions()
         options.log_severity_level = 3
         try:
@@ -198,7 +203,7 @@ def age_group(bucket: str) -> str:
 
 class Swapper:
     def __init__(self, config: dict):
-        self.net = Net(config["swapper_model"], config)
+        self.net = Net(config["swapper_model"], config, coreml_mlprogram=True)
         self.passes = max(1, min(3, int(config.get("swap_passes", 2))))
 
     def __call__(self, bgr: np.ndarray, kps: np.ndarray, target_embedding: np.ndarray):

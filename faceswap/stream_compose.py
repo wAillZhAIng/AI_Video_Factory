@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import json
 import os
@@ -45,6 +46,63 @@ def _sha256_file(path: Path) -> str:
         for chunk in iter(lambda: stream.read(1 << 20), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _face_roi_bounds(inv_m: np.ndarray, width: int, height: int, crop_size: int = 256, pad: int = 2):
+    """Clamped bounding box (x0, y0, x1, y1) of the warped crop quad, or None if empty."""
+    corners = np.array([[0, 0, 1], [crop_size, 0, 1], [crop_size, crop_size, 1], [0, crop_size, 1]], dtype=np.float32)
+    pts = (np.asarray(inv_m, dtype=np.float32) @ corners.T).T
+    x0 = max(0, int(np.floor(pts[:, 0].min())) - pad)
+    y0 = max(0, int(np.floor(pts[:, 1].min())) - pad)
+    x1 = min(width, int(np.ceil(pts[:, 0].max())) + pad)
+    y1 = min(height, int(np.ceil(pts[:, 1].max())) + pad)
+    if x1 <= x0 or y1 <= y0:
+        return None
+    return x0, y0, x1, y1
+
+
+def _roi_matrix(inv_m: np.ndarray, bounds) -> np.ndarray:
+    shifted = np.asarray(inv_m, dtype=np.float32).copy()
+    shifted[0, 2] -= bounds[0]
+    shifted[1, 2] -= bounds[1]
+    return shifted
+
+
+def _blend_roi(fg: np.ndarray, patch_roi: np.ndarray, m3_roi: np.ndarray, bounds) -> None:
+    x0, y0, x1, y1 = bounds
+    roi = fg[y0:y1, x0:x1].astype(np.float32)
+    fg[y0:y1, x0:x1] = np.clip(roi * (1.0 - m3_roi) + patch_roi.astype(np.float32) * m3_roi, 0, 255).astype(np.uint8)
+
+
+@functools.lru_cache(maxsize=4)
+def _supports_videotoolbox(ffmpeg: str = "ffmpeg") -> bool:
+    if sys.platform != "darwin":
+        return False
+    try:
+        out = subprocess.run([ffmpeg, "-hide_banner", "-encoders"], capture_output=True, text=True, timeout=15).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return "h264_videotoolbox" in out
+
+
+def _build_encode_cmd(width: int, height: int, rate: Fraction, frame_count: int, crf: int, output_path,
+                      *, use_videotoolbox: bool | None = None, ffmpeg: str = "ffmpeg") -> list[str]:
+    if use_videotoolbox is None:
+        use_videotoolbox = _supports_videotoolbox(ffmpeg)
+    rate_text = f"{rate.numerator}/{rate.denominator}"
+    if use_videotoolbox:
+        codec = ["-c:v", "h264_videotoolbox", "-q:v", str(max(45, min(85, round(100 - crf * 1.8)))), "-bf", "0"]
+    else:
+        codec = ["-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf)]
+    return [
+        ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{width}x{height}", "-r", rate_text, "-i", "-",
+        "-an", "-frames:v", str(frame_count), "-fps_mode", "passthrough",
+        "-enc_time_base", f"{rate.denominator}/{rate.numerator}",
+        "-video_track_timescale", str(rate.numerator),
+        *codec,
+        "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(output_path),
+    ]
 
 
 def _analysis_cache_key(rgb_sha256: str, config: dict, stride: int) -> str:
@@ -391,21 +449,13 @@ def render_swapped_background(request: dict, config: dict) -> dict:
         pix_fmt="gray", vf="scale=in_range=full:out_range=full,format=gray",
     )
     rate_text = f"{rate.numerator}/{rate.denominator}"
-    enc_cmd = [
-        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-        "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{width}x{height}", "-r", rate_text, "-i", "-",
-        "-an", "-frames:v", str(frame_count), "-fps_mode", "passthrough",
-        "-enc_time_base", f"{rate.denominator}/{rate.numerator}",
-        "-video_track_timescale", str(rate.numerator),
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf),
-        "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(output_path),
-    ]
+    enc_cmd = _build_encode_cmd(width, height, rate, frame_count, crf, output_path)
     enc_proc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
 
     rgb_bytes = source_width * source_height * 3
     alpha_bytes = source_width * source_height
     stats = {"total": frame_count, "swapped": 0, "occluded_faded": 0, "profile_faded": 0, "no_match": 0}
-    last_patches: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    last_patches: dict[int, tuple] = {}
     resize_out = (source_width, source_height) != (width, height)
 
     try:
@@ -440,16 +490,22 @@ def render_swapped_background(request: dict, config: dict) -> dict:
 
                     crop, swapped, _, _ = swapper(fg, kps, target_emb)
                     swapped = lab_match(swapped, crop, base, strength=color_strength)
-                    mask = cv2.warpAffine(base * w, inv_m, (source_width, source_height), flags=cv2.INTER_LINEAR)
-                    patch = cv2.warpAffine(swapped, inv_m, (source_width, source_height), flags=cv2.INTER_LINEAR)
-                    m3 = mask[..., None]
-                    fg = np.clip(fg * (1.0 - m3) + patch * m3, 0, 255).astype(np.uint8)
-                    if enhancer is not None and mask.max() > 0:
+                    bounds = _face_roi_bounds(inv_m, source_width, source_height)
+                    if bounds is None:
+                        continue
+                    roi_size = (bounds[2] - bounds[0], bounds[3] - bounds[1])
+                    inv_roi = _roi_matrix(inv_m, bounds)
+                    mask_roi = cv2.warpAffine(base * w, inv_roi, roi_size, flags=cv2.INTER_LINEAR)
+                    patch_roi = cv2.warpAffine(swapped, inv_roi, roi_size, flags=cv2.INTER_LINEAR)
+                    m3_roi = mask_roi[..., None]
+                    _blend_roi(fg, patch_roi, m3_roi, bounds)
+                    if enhancer is not None and mask_roi.max() > 0:
                         ref_crop, enhanced, e_matrix = enhancer(fg, kps)
                         mixed = cv2.addWeighted(ref_crop, 1.0 - enhancer_blend, enhanced, enhancer_blend, 0)
-                        back = cv2.warpAffine(mixed, cv2.invertAffineTransform(e_matrix), (source_width, source_height), flags=cv2.INTER_LINEAR)
-                        fg = np.clip(fg * (1.0 - m3) + back * m3, 0, 255).astype(np.uint8)
-                    last_patches[t_idx] = (patch, m3)
+                        e_inv_roi = _roi_matrix(cv2.invertAffineTransform(e_matrix), bounds)
+                        back_roi = cv2.warpAffine(mixed, e_inv_roi, roi_size, flags=cv2.INTER_LINEAR)
+                        _blend_roi(fg, back_roi, m3_roi, bounds)
+                    last_patches[t_idx] = (bounds, patch_roi, m3_roi)
                     frame_swapped = True
             else:
                 for t_idx in range(len(embeddings)):
@@ -457,8 +513,8 @@ def render_swapped_background(request: dict, config: dict) -> dict:
                     if cached_patch is None:
                         stats["no_match"] += 1
                         continue
-                    patch, m3 = cached_patch
-                    fg = np.clip(fg * (1.0 - m3) + patch * m3, 0, 255).astype(np.uint8)
+                    bounds, patch_roi, m3_roi = cached_patch
+                    _blend_roi(fg, patch_roi, m3_roi, bounds)
                     frame_swapped = True
 
             if frame_swapped:
