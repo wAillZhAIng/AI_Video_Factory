@@ -2424,11 +2424,13 @@ class ProductionService:
                 marker = {}
         async with self.start_lock:
             state = self.repository.state()
-            try:
-                self._serial_guard(state, [task_id])
-            except HTTPException as exc:
-                return {'task_id':task_id, 'status':'WAITING_QUEUE', 'reason':str(exc.detail).split('：', 1)[0],
-                        'message':'审核已保存；等待指定的前一条人物完成20个背景成片后再继续'}
+            target_lane = self._request_lane(state, [task_id], stage)
+            if target_lane != "collector":
+                try:
+                    self._serial_guard(state, [task_id])
+                except HTTPException as exc:
+                    return {'task_id':task_id, 'status':'WAITING_QUEUE', 'reason':str(exc.detail).split('：', 1)[0],
+                            'message':'审核已保存；等待指定的前一条人物完成20个背景成片后再继续'}
             task = find(state, "tasks", task_id)
             if self._legacy_cutout_requires_retirement(state, task):
                 await asyncio.to_thread(
@@ -2551,11 +2553,11 @@ class ProductionService:
                     for k in ('identity','execution_id','prompt_id','image_sha256','response_sha256'))):
                     raise HTTPException(409, 'BACKGROUND_DOWNLOAD_EVIDENCE_CHANGED')
                 isolated = True
-            if isolated and (any(row["status"] in {"QUEUED", "RUNNING"} and task_id not in row["task_ids"] for row in state["batches"])
-                    or any(row["task_id"] != task_id and row["status"] in {"queued", "running"} for row in state["runs"])):
+            if isolated and (any(row["status"] in {"QUEUED", "RUNNING"} and self._batch_lane(state, row) == target_lane and task_id not in row["task_ids"] for row in state["batches"])
+                    or any(row["task_id"] != task_id and row["status"] in {"queued", "running"} and self._run_lane(row) == target_lane for row in state["runs"])):
                 return {"task_id": task_id, "status": "WAITING_QUEUE", "reason": "OTHER_TASK_RUNNING",
                     "message": "已有真实任务运行；保留当前 BG01 批准，等待串行执行槽空闲。"}
-            if not isolated and any(row["status"] == "PAUSED" and task_id not in row["task_ids"] for row in state["batches"]):
+            if not isolated and stage != "collector" and any(row["status"] == "PAUSED" and self._batch_lane(state, row) == target_lane and task_id not in row["task_ids"] for row in state["batches"]):
                 return {"task_id": task_id, "status": "WAITING_MANUAL", "reason": "OTHER_BATCH_PAUSED",
                     "message": "审核已保存；另一个生产批次仍暂停，此任务未加入该历史队列。"}
             unknown = None if self._allow_duplicate_billing() else next((row for row in reversed(state["runs"]) if row["task_id"] == task_id and row.get("error_code") == "UNKNOWN_EXTERNAL_REQUEST"), None)
@@ -2588,11 +2590,13 @@ class ProductionService:
                     return {"task_id": task_id, "status": "WAITING_MANUAL", "reason": held["result"]["error_code"],
                         "message": held["result"]["error_message"]}
             batch = next((row for row in state["batches"] if row["status"] in ACTIVE_BATCHES
+                and self._batch_lane(state, row) == target_lane
                 and (not isolated or row["status"] != "PAUSED")), None)
             batch_id = batch["id"] if batch else new_id("batch")
             locals_retry_failed = bool(explicit and stage == 'background' and self._is_sequence_local_compose_failure(state, task))
             def change(current):
-                self._serial_guard(current, [task_id])
+                if target_lane != "collector":
+                    self._serial_guard(current, [task_id])
                 task = find(current, "tasks", task_id)
                 serial_group = self._serial_active(current)
                 self._validate_serial_authorization_retry(serial_group, _serial_authorization_retry)
@@ -2671,7 +2675,7 @@ class ProductionService:
                 else:
                     current["batches"].append({"id": batch_id, "status": "QUEUED", "task_ids": [task_id],
                         "items": [{"task_id": task_id, "status": "QUEUED", "stage": stage or task["current_stage"]}],
-                        "active_task_id": None, "summary": {}, "created_at": now(), "updated_at": now()})
+                        "active_task_id": None, "summary": {"lane": target_lane}, "created_at": now(), "updated_at": now()})
                 audit(current, "production.auto_continue", batch_id, "人工前置条件已处理，继续已保存步骤；不重复抠像或外部请求", task_id)
             self.repository.mutate(change)
             return {"accepted": True, "task_id": task_id, "batch_id": batch_id, "message": "已自动进入生产队列"}
@@ -4049,7 +4053,8 @@ class ProductionService:
         """Release explicit external-recovery intents after the serial queue is idle."""
         state = await asyncio.to_thread(self.repository.state)
         await self._resume_background_dependency_intents(state)
-        if any(batch.get("status") in ACTIVE_BATCHES for batch in state.get("batches", [])):
+        if any(batch.get("status") in ACTIVE_BATCHES and self._batch_lane(state, batch) == "production"
+               for batch in state.get("batches", [])):
             return
         pending = []
         for task in state.get("tasks", []):
@@ -4062,7 +4067,9 @@ class ProductionService:
                 continue
             pending.append((task["id"], recovery.get("stage"), recovery.get("prompt_id")))
         for task_id, _stage, _prompt_id in pending:
-            if any(batch.get("status") in ACTIVE_BATCHES for batch in (await asyncio.to_thread(self.repository.state)).get("batches", [])):
+            live_state = await asyncio.to_thread(self.repository.state)
+            if any(batch.get("status") in ACTIVE_BATCHES and self._batch_lane(live_state, batch) == "production"
+                   for batch in live_state.get("batches", [])):
                 return
             task = find(await asyncio.to_thread(self.repository.state), "tasks", task_id)
             production = task.get("context", {}).get("production", {})
@@ -6536,7 +6543,8 @@ class ProductionService:
         authorization_error = plan.get("error_code") in EXTERNAL_AUTHORIZATION_ERRORS
         if authorization_error and not _from_pending:
             self._request_external_recovery(task_id, stage, prompt_id)
-        if any(batch.get("status") in ACTIVE_BATCHES for batch in state.get("batches", [])):
+        if any(batch.get("status") in ACTIVE_BATCHES and self._batch_lane(state, batch) == "production"
+               for batch in state.get("batches", [])):
             return {**plan, "reconciled": False, "status": "WAITING_QUEUE", "pending_recovery": authorization_error,
                     "message": "已有生产队列正在运行；一键修复请求已保存，队列空闲且当前任务授权就绪后自动继续，不重复提交外部请求"}
         if stage == "prompt":
@@ -6601,6 +6609,49 @@ class ProductionService:
     def business_asset(asset):
         return asset.get("legacy_reference", {}).get("execution_scope") != "TECHNICAL_VALIDATION"
 
+    @staticmethod
+    def _run_lane(run):
+        return "collector" if (run or {}).get("stage") == "collector" else "production"
+
+    def _request_lane(self, state, task_ids, stage):
+        if stage is not None and stage != "collector":
+            return "production"
+        if not task_ids:
+            return "production"
+        tasks_by_id = {row["id"]: row for row in state.get("tasks", [])}
+        for tid in task_ids:
+            task = tasks_by_id.get(tid)
+            if not task:
+                return "production"
+            selected = stage or self.next_stage(task)
+            if selected != "collector":
+                return "production"
+        return "collector"
+
+    def _batch_lane(self, state, batch):
+        summary = batch.get("summary") or {}
+        if isinstance(summary, dict) and summary.get("lane") in {"collector", "production"}:
+            return summary["lane"]
+        items = batch.get("items") or []
+        if items and any(item.get("stage") not in {None, "collector"} for item in items):
+            return "production"
+        task_ids = batch.get("task_ids") or []
+        if not task_ids:
+            return "production"
+        tasks_by_id = {row["id"]: row for row in state.get("tasks", [])}
+        for tid in task_ids:
+            task = tasks_by_id.get(tid)
+            if not task:
+                return "production"
+            prod = (task.get("context") or {}).get("production") or {}
+            req_stage = prod.get("requested_stage")
+            if req_stage is not None:
+                if req_stage != "collector":
+                    return "production"
+            elif task.get("current_stage") != "collector" or task.get("collector_result"):
+                return "production"
+        return "collector"
+
     async def start(self, task_ids, *, retry=False, stage=None, prompt_id=None, person_asset_id=None, ai_handoff_run_id=None, ai_handoff_quality_recovery_error_id=None, serial_queue_id=None, _serial_authorization_retry=None):
         if self.settings.app_mode != "integration":
             raise HTTPException(409, "INTEGRATION_MODE_REQUIRED")
@@ -6625,14 +6676,16 @@ class ProductionService:
             if not self._allow_duplicate_billing() and serial_queue_id and (_serial_unknown_run_blocks(state, task_ids[0],self.settings.storage_root)
                     or unresolved_business_tickets(self.settings.storage_root)):
                 raise HTTPException(409, 'UNKNOWN_EXTERNAL_REQUEST：存在未确认外部请求或票据，不自动重发')
-            if group and (group.get('last_error') or {}).get('code') in EXTERNAL_AUTHORIZATION_ERRORS:
+            request_lane = self._request_lane(state, task_ids, stage)
+            if request_lane != "collector" and group and (group.get('last_error') or {}).get('code') in EXTERNAL_AUTHORIZATION_ERRORS:
                 retry_intent = group.get('authorization_retry_intent') or {}
                 if (serial_queue_id != group['id'] or not retry_intent or _serial_authorization_retry != retry_intent
                         or retry_intent.get('queue_id') != group['id'] or retry_intent.get('cursor') != group['cursor']
                         or retry_intent.get('error_code') != (group.get('last_error') or {}).get('code')):
                     raise HTTPException(409, 'PERSON_SERIAL_AUTHORIZATION_REQUIRES_REPAIR')
-            self._serial_guard(state, task_ids)
-            if any(batch["status"] in ACTIVE_BATCHES and not (
+            if request_lane != "collector":
+                self._serial_guard(state, task_ids)
+            if any(batch["status"] in ACTIVE_BATCHES and self._batch_lane(state, batch) == request_lane and not (
                     serial_queue_id and group
                     and (group["items"][group["cursor"]].get("manual_review_id")
                          or group["items"][group["cursor"]].get("ordinary_review_id")
@@ -6775,14 +6828,16 @@ class ProductionService:
                 if not self._allow_duplicate_billing() and serial_queue_id and (_serial_unknown_run_blocks(current, task_ids[0],self.settings.storage_root)
                         or unresolved_business_tickets(self.settings.storage_root)):
                     raise HTTPException(409, 'UNKNOWN_EXTERNAL_REQUEST：存在未确认外部请求或票据，不自动重发')
-                if group and (group.get('last_error') or {}).get('code') in EXTERNAL_AUTHORIZATION_ERRORS:
+                current_lane = self._request_lane(current, task_ids, stage)
+                if current_lane != "collector" and group and (group.get('last_error') or {}).get('code') in EXTERNAL_AUTHORIZATION_ERRORS:
                     retry_intent = group.get('authorization_retry_intent') or {}
                     if (serial_queue_id != group['id'] or not retry_intent or _serial_authorization_retry != retry_intent
                             or retry_intent.get('queue_id') != group['id'] or retry_intent.get('cursor') != group['cursor']
                             or retry_intent.get('error_code') != (group.get('last_error') or {}).get('code')):
                         raise HTTPException(409, 'PERSON_SERIAL_AUTHORIZATION_REQUIRES_REPAIR')
-                self._serial_guard(current, task_ids)
-                if any(batch["status"] in ACTIVE_BATCHES and not (
+                if current_lane != "collector":
+                    self._serial_guard(current, task_ids)
+                if any(batch["status"] in ACTIVE_BATCHES and self._batch_lane(current, batch) == current_lane and not (
                         serial_queue_id and group
                         and (group["items"][group["cursor"]].get("manual_review_id")
                              or group["items"][group["cursor"]].get("ordinary_review_id")
@@ -6791,7 +6846,8 @@ class ProductionService:
                         and task_ids[0] not in batch.get("task_ids", [])
                     ) for batch in current["batches"]):
                     raise HTTPException(409, "BATCH_ALREADY_ACTIVE")
-                if any(run["provider"] != "mock" and run["status"] in {"queued", "running"} for run in current["runs"]):
+                if any(run["provider"] != "mock" and run["status"] in {"queued", "running"}
+                       and self._run_lane(run) == current_lane for run in current["runs"]):
                     raise HTTPException(409, "ALREADY_RUNNING")
                 for task_id in task_ids:
                     previous = find(state, "tasks", task_id)
@@ -6803,7 +6859,7 @@ class ProductionService:
                     serial_group.pop('authorization_retry_intent', None)
                 current["batches"].append({"id": batch_id, "status": "QUEUED", "task_ids": task_ids,
                     "items": [{"task_id": task_id, "status": "QUEUED", "stage": "collector"} for task_id in task_ids],
-                    "active_task_id": None, "summary": {}, "created_at": now(), "updated_at": now()})
+                    "active_task_id": None, "summary": {"lane": current_lane}, "created_at": now(), "updated_at": now()})
                 for task_id in task_ids:
                     task = find(current, "tasks", task_id)
                     production = task["context"].setdefault("production", {})

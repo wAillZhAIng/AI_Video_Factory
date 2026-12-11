@@ -172,17 +172,29 @@ class CollectorAutostartSQLiteTests(unittest.TestCase):
         self.app = FastAPI()
         self.app.include_router(self.router)
 
-    def active_batch(self, status="RUNNING"):
+    def active_batch(self, status="RUNNING", stage="collector"):
         task_id = asyncio.run(self.collector.create(self.row))["task_id"]
         def change(state):
             task = next(t for t in state["tasks"] if t["id"] == task_id)
-            task.update(status="RUNNING", current_stage="cutout")
-            task["context"]["production"] = {"batch_id": "existing-batch", "automatic": True}
+            task.update(status="RUNNING", current_stage=stage)
+            task["context"]["production"] = {"batch_id": "existing-batch", "automatic": True, "requested_stage": stage}
+            lane = "collector" if stage == "collector" else "production"
             state["batches"].append({"id": "existing-batch", "status": status, "task_ids": [task_id],
-                "items": [{"task_id": task_id, "status": "RUNNING", "stage": "cutout"}], "active_task_id": task_id,
-                "summary": {}, "created_at": "2026-10-13T00:00:00Z", "updated_at": "2026-10-13T00:00:00Z"})
+                "items": [{"task_id": task_id, "status": "RUNNING", "stage": stage}], "active_task_id": task_id,
+                "summary": {"lane": lane}, "created_at": "2026-10-13T00:00:00Z", "updated_at": "2026-10-13T00:00:00Z"})
         self.repository.mutate(change)
         return task_id
+
+    def test_collector_lane_runs_concurrently_with_running_production_batch(self):
+        self.active_batch(status="RUNNING", stage="compose")
+        with TestClient(self.app) as client:
+            result = client.post("/api/collector/create-batch", json={"rows": [self.row], "start_collection": True}).json()
+        self.assertTrue(result["started"], result)
+        state = self.repository.state()
+        self.assertEqual(len(state["batches"]), 2)
+        lanes = {b["summary"].get("lane") for b in state["batches"]}
+        self.assertEqual(lanes, {"production", "collector"})
+        self.production.launch.assert_awaited_once()
 
     def test_running_batch_append_uses_real_production_service_and_sqlite_readback(self):
         old_id = self.active_batch()
