@@ -54,12 +54,27 @@ class StateRepository:
         self.mock_product_ids = {row["id"] for row in seed["products"]}
         self.mock_account_ids = {row["id"] for row in seed["accounts"]}
         self.lock = RLock()
+        self._cache_lock = RLock()
+        self._write_seq = 0
+        self._raw_state_cache: tuple[tuple[int, int], dict] | None = None
+        self._ui_state_cache: tuple[tuple[int, int], dict] | None = None
         self.engine = create_engine(database_url, connect_args={"check_same_thread": False, "timeout": 30} if database_url.startswith("sqlite:") else {})
 
         @event.listens_for(self.engine, "connect")
         def enable_foreign_keys(connection, _):
             if self.engine.dialect.name == "sqlite":
                 connection.execute("PRAGMA foreign_keys=ON")
+                connection.execute("PRAGMA busy_timeout=30000")
+                if ":memory:" not in database_url:
+                    connection.execute("PRAGMA journal_mode=WAL")
+                    connection.execute("PRAGMA synchronous=NORMAL")
+
+        @event.listens_for(self.engine, "commit")
+        def invalidate_state_cache(_):
+            with self._cache_lock:
+                self._write_seq += 1
+                self._raw_state_cache = None
+                self._ui_state_cache = None
 
         inspector = inspect(self.engine)
         existing_tables = set(inspector.get_table_names()) - {"alembic_version"}
@@ -139,9 +154,34 @@ class StateRepository:
         state["settings"] = SettingsView.model_validate({field: getattr(row, field) for field in SettingsView.model_fields}).model_dump(mode="json")
         return FactoryState.model_validate(state).model_dump(mode="json")
 
+    def _cache_token(self, session: Session) -> tuple[int, int] | None:
+        if self.engine.dialect.name != "sqlite":
+            return None
+        row = session.connection().exec_driver_sql("PRAGMA data_version").fetchone()
+        data_version = int(row[0]) if row else 0
+        with self._cache_lock:
+            return (data_version, self._write_seq)
+
     def state(self, *, scope: Literal["raw", "production", "history", "technical"] = "raw") -> dict:
+        with Session(self.engine) as session:
+            token = self._cache_token(session)
+            if token is not None:
+                with self._cache_lock:
+                    if self._raw_state_cache is not None and self._raw_state_cache[0] == token:
+                        cached = copy.deepcopy(self._raw_state_cache[1])
+                        return self._production_state(cached) if scope == "production" and self.app_mode == "integration" else cached
         with self.lock, Session(self.engine) as session:
+            token = self._cache_token(session)
+            if token is not None:
+                with self._cache_lock:
+                    if self._raw_state_cache is not None and self._raw_state_cache[0] == token:
+                        cached = copy.deepcopy(self._raw_state_cache[1])
+                        return self._production_state(cached) if scope == "production" and self.app_mode == "integration" else cached
             state = self._read(session)
+            if token is not None:
+                with self._cache_lock:
+                    if self._write_seq == token[1]:
+                        self._raw_state_cache = (token, copy.deepcopy(state))
         return self._production_state(state) if scope == "production" and self.app_mode == "integration" else state
 
     def read_production_ui_state(self) -> dict:
@@ -154,6 +194,12 @@ class StateRepository:
         """
         if self.app_mode != "integration" or self.engine.dialect.name != "sqlite":
             return self.state(scope="production")
+        with Session(self.engine) as session:
+            token = self._cache_token(session)
+            if token is not None:
+                with self._cache_lock:
+                    if self._ui_state_cache is not None and self._ui_state_cache[0] == token:
+                        return copy.deepcopy(self._ui_state_cache[1])
         # The production UI no longer projects or truncates retired Factory
         # cutout telemetry.  The only current foreground receipt belongs to
         # the embedded Jianying queue and is represented by normal person
@@ -173,6 +219,7 @@ class StateRepository:
             # Explicit BEGIN gives all collections the same SQLite read snapshot,
             # including on Python versions using legacy sqlite transaction mode.
             session.connection().exec_driver_sql("BEGIN")
+            token = self._cache_token(session)
             for key, (model, schema) in COLLECTIONS.items():
                 # Schema validators reconstruct the model's legacy/error aliases;
                 # Python @property descriptors are not selectable SQL columns.
@@ -194,7 +241,12 @@ class StateRepository:
             row = session.get(m.FactorySettings, "settings")
             state["settings"] = SettingsView.model_validate({field: getattr(row, field)
                 for field in SettingsView.model_fields}).model_dump(mode="json")
-        return self._production_state(FactoryState.model_validate(state).model_dump(mode="json"))
+        result = self._production_state(FactoryState.model_validate(state).model_dump(mode="json"))
+        if token is not None:
+            with self._cache_lock:
+                if self._write_seq == token[1]:
+                    self._ui_state_cache = (token, copy.deepcopy(result))
+        return result
 
     @staticmethod
     def _read_rows(session, key, statement):

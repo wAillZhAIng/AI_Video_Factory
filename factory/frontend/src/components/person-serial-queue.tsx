@@ -66,7 +66,7 @@ export function PersonSerialQueue({task, tasks, assets, reviews, qualities, pers
   const cancelGuard=useRef(false);
   const key=`factory-person-serial-unknown:${first}:${second}`;
   const scope=first || task.id;
-  const queue=useQuery({queryKey:["person-serial-queue",scope],queryFn:()=>request<SerialQueue>(`/api/production/person-serial-queue?task_id=${encodeURIComponent(scope)}`,{signal:AbortSignal.timeout(30000)}),retry:false,refetchInterval:5000});
+  const queue=useQuery({queryKey:["person-serial-queue",scope],queryFn:()=>request<SerialQueue>(`/api/production/person-serial-queue?task_id=${encodeURIComponent(scope)}`,{signal:AbortSignal.timeout(30000)}),retry:false,refetchInterval:15000,refetchIntervalInBackground:false});
   useEffect(()=>{
     if(!first || !second) {setSubmissionState("none");setStoredRequestId("");return;}
     try {const [saved,id]=String(window.sessionStorage.getItem(key) || "").split(":");setSubmissionState(saved==="unknown" ? "unknown" : saved==="accepted" ? "accepted" : "none");setStoredRequestId(id || "");} catch {setSubmissionState("none");setStoredRequestId("");}

@@ -49,12 +49,36 @@ RETIRED_CONTEXT_KEYS = frozenset({
 JIANYING_PERSON_SOURCES = frozenset({"VideoFusionPersonImport", "VideoFusionStudio"})
 
 
+_FILE_HASH_CACHE_LOCK = threading.Lock()
+_FILE_HASH_CACHE: dict[tuple[str, int, int, int], str] = {}
+_FILE_HASH_CACHE_MIN_BYTES = 4 * 1024 * 1024
+_FILE_HASH_CACHE_MAX_ENTRIES = 512
+
+
 def file_hash(path):
+    target = Path(path)
+    cache_key = None
+    try:
+        st = target.stat()
+        if st.st_size >= _FILE_HASH_CACHE_MIN_BYTES:
+            cache_key = (str(target.resolve()), st.st_size, st.st_mtime_ns, st.st_ino)
+            with _FILE_HASH_CACHE_LOCK:
+                cached = _FILE_HASH_CACHE.get(cache_key)
+                if cached is not None:
+                    return cached
+    except OSError:
+        cache_key = None
     digest = hashlib.sha256()
-    with Path(path).open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+    with target.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(4 * 1024 * 1024), b""):
             digest.update(chunk)
-    return digest.hexdigest()
+    result = digest.hexdigest()
+    if cache_key is not None:
+        with _FILE_HASH_CACHE_LOCK:
+            if len(_FILE_HASH_CACHE) >= _FILE_HASH_CACHE_MAX_ENTRIES:
+                _FILE_HASH_CACHE.pop(next(iter(_FILE_HASH_CACHE)))
+            _FILE_HASH_CACHE[cache_key] = result
+    return result
 
 
 def probe_media(path, *, count_frames=False):

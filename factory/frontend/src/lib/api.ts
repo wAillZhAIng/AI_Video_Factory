@@ -39,7 +39,7 @@ export class ApiRequestError extends Error {
 }
 async function requestJson<T>(url:string,options?:RequestInit,timeoutMs?:number|null):Promise<T> {
   let signal=options?.signal;
-  if(timeoutMs===undefined)signal ||= AbortSignal.timeout(10000);
+  if(timeoutMs===undefined)signal ||= AbortSignal.timeout(30000);
   else if(timeoutMs!==null)signal=AbortSignal.any([AbortSignal.timeout(timeoutMs),...(signal?[signal]:[])]);
   const response=await fetch(url,{...options,headers:{...(options?.body instanceof FormData?{}:{"Content-Type":"application/json"}),...options?.headers},signal});
   if(!response.ok){const body=await response.json().catch(()=>({detail:"请求失败"}));throw new ApiRequestError(response.status,body.detail);}
@@ -169,7 +169,7 @@ export async function restoreSourceReview(taskId:string,source:Asset):Promise<So
 export async function submitFactoryAction(input:{action:string;entity_id?:string;task_id?:string;payload?:unknown}):Promise<ActionResponse> {
   try {
     return await request<ActionResponse>("/api/actions",{method:"POST",body:JSON.stringify(input),
-      ...(input.action==="production.resume" || input.action.startsWith("review.")?{signal:AbortSignal.timeout(120000)}:{})});
+      signal:AbortSignal.timeout(120000)});
   } catch(error) {
     if(input.action!=="production.resume" || error instanceof ApiRequestError)throw error;
     const payload=input.payload && typeof input.payload==="object"?input.payload as {batch_id?:string}:undefined;

@@ -42,6 +42,8 @@ def prepare_background_image(entry: dict, job: dict, directory: Path, media: dic
     state = json.loads(state_path.read_text()) if state_path.is_file() else {}
     if state and state.get("identity") != identity and state.get("base_identity") != base_identity:
         raise RuntimeError("rpa_background_context_changed: existing image and request preserved")
+    if state and state.get("identity"):
+        identity = state["identity"]
     if state.get("status") == "completed":
         if not image.is_file() or file_hash(image) != state["image_sha256"]:
             raise RuntimeError("rpa_background_missing_or_changed")
@@ -51,6 +53,36 @@ def prepare_background_image(entry: dict, job: dict, directory: Path, media: dic
     queue = require_rpa(config)
     response_path = directory / "rpa_response.json"
     request_path = directory / "background_image_request.json"
+
+    def _consume_response(expected_identity: str, expected_execution_id: str) -> tuple[Path, dict] | None:
+        if not response_path.is_file():
+            return None
+        response = json.loads(response_path.read_text())
+        if response.get("identity") != expected_identity or response.get("execution_id") != expected_execution_id:
+            raise RuntimeError("rpa_response_identity_mismatch")
+        if response.get("status") != "completed":
+            state.update(status="failed", error=response.get("error", "rpa_failed"))
+            save_json(state_path, state)
+            return None
+        raw = Path(response["image"]).resolve()
+        if not raw.is_relative_to(directory.resolve()) or not raw.is_file():
+            raise RuntimeError("rpa_image_outside_job_or_missing")
+        image_dimensions(raw)
+        partial = directory / "background.part.png"
+        command(["ffmpeg", "-y", "-v", "error", "-i", str(raw), "-frames:v", "1", str(partial)])
+        partial.replace(image)
+        state.update(status="completed", image=str(image), image_sha256=file_hash(image),
+                     conversation_url=response.get("conversation_url", ""))
+        save_json(state_path, state)
+        print(f"[RPA DONE] ChatGPT背景图已下载并校验 {image}", flush=True)
+        return image, state
+
+    if state and state.get("status") == "awaiting_desktop" and response_path.is_file():
+        completed = _consume_response(identity, str(state.get("execution_id") or ""))
+        if completed is not None:
+            return completed
+        if not config.get("_retry_background"):
+            raise RuntimeError(str(state.get("error") or "rpa_failed"))
     if state and config.get("_retry_background"):
         if state.get("status") not in {"failed", "rejected", "stopped", "canceled", "cancelled"}:
             raise RuntimeError("rpa_retry_unconfirmed_task: 请先确认影刀流程停止和旧响应；不重发未确认请求")
@@ -98,25 +130,10 @@ def prepare_background_image(entry: dict, job: dict, directory: Path, media: dic
     last_report = 0.0
     while time.monotonic() < deadline:
         if response_path.is_file():
-            response = json.loads(response_path.read_text())
-            if response.get("identity") != identity or response.get("execution_id") != execution_id:
-                raise RuntimeError("rpa_response_identity_mismatch")
-            if response.get("status") != "completed":
-                state.update(status="failed", error=response.get("error", "rpa_failed"))
-                save_json(state_path, state)
-                raise RuntimeError(str(state["error"]))
-            raw = Path(response["image"]).resolve()
-            if not raw.is_relative_to(directory.resolve()) or not raw.is_file():
-                raise RuntimeError("rpa_image_outside_job_or_missing")
-            image_dimensions(raw)
-            partial = directory / "background.part.png"
-            command(["ffmpeg", "-y", "-v", "error", "-i", str(raw), "-frames:v", "1", str(partial)])
-            partial.replace(image)
-            state.update(status="completed", image=str(image), image_sha256=file_hash(image),
-                         conversation_url=response.get("conversation_url", ""))
-            save_json(state_path, state)
-            print(f"[RPA DONE] ChatGPT背景图已下载并校验 {image}", flush=True)
-            return image, state
+            completed = _consume_response(identity, execution_id)
+            if completed is not None:
+                return completed
+            raise RuntimeError(str(state.get("error") or "rpa_failed"))
         if time.monotonic() - last_report >= float(config.get("progress_wait_interval_s", 15)):
             claimed = (queue / f"{execution_id}.claim.json").is_file()
             print(f"[RPA WAIT] {'影刀已领取，等待生成和下载' if claimed else '等待影刀客户端领取本地任务'}；Ctrl+C保留任务", flush=True)

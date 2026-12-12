@@ -265,6 +265,7 @@ def create_app(config: Settings | None = None, collector_adapter=None) -> FastAP
                     scope: Literal["raw", "production", "history", "technical"] | None = None):
             selected_scope = scope or ("raw" if key == "publishing" else "production")
             rows = (repository.read_assets(task_id=task_id, scope=selected_scope) if key == "assets"
+                    else repository.read_production_ui_state()[key] if selected_scope == "production"
                     else repository.state(scope=selected_scope)[key])
             return [row for row in rows if
                     (task_id is None or row.get("task_id", row.get("id")) == task_id)
