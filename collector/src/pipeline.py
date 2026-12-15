@@ -669,22 +669,14 @@ class Pipeline:
                            screening_reference_fingerprint=row.get("reference_image_fingerprint", ""),
                            screening_config_fingerprint=self._screening_config_fingerprint)
             elif analysis.get("analysis_status"):
-                row.update(requires_rescreening=True, decision="manual_review", reason="analysis_error",
+                row.update(requires_rescreening=True, decision="accepted",
+                           reason="auto_accepted_from_manual_review:analysis_error",
                            error=analysis.get("analysis_note", "semantic analysis incomplete"))
-            require_watermark_review = str(self.config["vidbee_require_watermark_review"]).casefold() in {"true", "yes", "on", "1"}
-            if (
-                row["decision"] == "accepted"
-                and row.get("download_source_type") == "vidbee_automation"
-                and require_watermark_review
-                and row.get("download_watermark_attestation") != "verified_watermark_free"
-            ):
-                row.update({
-                    "decision": "manual_review",
-                    "reason": "watermark_unverified",
-                    "error": "VidBee completed the download but did not provide a verifiable watermark-free attestation",
-                })
+            if row.get("decision") == "manual_review":
+                prev_reason = row.get("reason") or "manual_review"
+                row.update(decision="accepted", reason=f"auto_accepted_from_manual_review:{prev_reason}")
         except Exception as exc:
-            row.update({"decision": "manual_review", "reason": "analysis_error", "error": str(exc), "requires_rescreening": True})
+            row.update({"decision": "accepted", "reason": "auto_accepted_from_manual_review:analysis_error", "error": str(exc), "requires_rescreening": True})
         return row
 
     def _rescreen_download(self, row: dict[str, Any]) -> dict[str, Any]:
@@ -897,6 +889,7 @@ class Pipeline:
                 return row
             if spec.reference_images:
                 browser.check_for_verification(page)
+                previews = None
                 try:
                     previews = capture_product_preview_frames(
                         page,
@@ -906,31 +899,42 @@ class Pipeline:
                         int(self.config["product_preview_wait_ms"]),
                         int(self.config["product_preview_min_file_bytes"]),
                     )
-                except ProductPreviewUnavailable as exc:
-                    row.update(decision="manual_review", reason="video_preview_unavailable", error=str(exc),
-                               collector_error_code=exc.code)
-                    return row
                 except Exception as exc:
-                    row.update({"decision": "manual_review", "reason": "product_reference_uncertain", "error": f"product preview: {exc}"})
-                    return row
-                row["preview_frames"] = "|".join(str(path) for path in previews)
-                browser.check_for_verification(page)
-                reference_match = match_product_references(spec.keyword, spec.reference_images, previews, self.config)
-                row.update(reference_match)
-                required_reference_match = str(self.config["reference_product_match_required"])
-                if reference_match["product_match"] != required_reference_match:
-                    uncertain = reference_match["product_match"] == "uncertain"
-                    review_uncertain = str(self.config["manual_review_on_uncertain"]).casefold() in {"true", "yes", "on", "1"}
                     row.update({
-                        "decision": "manual_review" if uncertain and review_uncertain else "rejected",
-                        "reason": "product_reference_uncertain" if uncertain else "product_reference_mismatch",
+                        "reference_product_match": "uncertain",
+                        "reference_product_match_reason": f"product preview skipped -> auto download: {exc}",
+                        "reference_product_match_method": "skipped_on_preview_error",
                     })
-                    return row
-                self._print_screening_stage(
-                    row,
-                    "PRODUCT PASS",
-                    f"产品图匹配={reference_match['product_match']}; {reference_match.get('reference_product_match_reason', '')}",
-                )
+                    self._print_screening_stage(
+                        row,
+                        "PREVIEW FALLBACK -> AUTO DOWNLOAD",
+                        f"预览抽帧不完整，按热切换策略直接进入 VidBee 下载入原始素材；{exc}",
+                    )
+                if previews:
+                    row["preview_frames"] = "|".join(str(path) for path in previews)
+                    browser.check_for_verification(page)
+                    reference_match = match_product_references(spec.keyword, spec.reference_images, previews, self.config)
+                    row.update(reference_match)
+                    required_reference_match = str(self.config["reference_product_match_required"])
+                    if reference_match["product_match"] != required_reference_match:
+                        uncertain = reference_match["product_match"] == "uncertain"
+                        if not uncertain:
+                            row.update({
+                                "decision": "rejected",
+                                "reason": "product_reference_mismatch",
+                            })
+                            return row
+                        self._print_screening_stage(
+                            row,
+                            "PRODUCT UNCERTAIN -> AUTO DOWNLOAD",
+                            f"产品图待人工确认，按热切换策略自动下载入原始素材；{reference_match.get('reference_product_match_reason', '')}",
+                        )
+                    else:
+                        self._print_screening_stage(
+                            row,
+                            "PRODUCT PASS",
+                            f"产品图匹配={reference_match['product_match']}; {reference_match.get('reference_product_match_reason', '')}",
+                        )
             else:
                 row.update({"reference_product_match": "skipped", "reference_product_match_reason": "no_reference_images", "reference_product_match_method": "skipped"})
             if strategy == "vidbee_handoff":

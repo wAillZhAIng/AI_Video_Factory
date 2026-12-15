@@ -180,7 +180,11 @@ def probe_status(storage_root: Path, *, max_age_s=120) -> dict:
             result.update(error_code='CHATGPT_PAGE_ERROR', message='固定对话显示加载错误；保留页面，未发送提示词')
         elif not snapshot.get("editors"):
             result.update(error_code="CHATGPT_LOGIN_OR_EDITOR_REQUIRED", message="固定对话输入框不可用，请检查 ChatGPT 登录或页面加载")
-        elif any(str(editor.get("input_text", "")).strip() for editor in snapshot["editors"]):
+        elif any(
+            str(editor.get("input_text", "")).strip()
+            and not re.search(r"(?:按\s*Tab\s*键接受|press\s*tab\s*to\s*accept)\s*$", str(editor.get("input_text", "")).strip(), re.IGNORECASE)
+            for editor in snapshot["editors"]
+        ):
             result.update(error_code="CHATGPT_EXISTING_DRAFT", draft_present=True,
                           message="固定对话存在未发送草稿，内容已保留；需人工确认后才能自动生成")
         elif len(snapshot['editors']) != 1:

@@ -33,6 +33,29 @@ def _confirmed_composer(editor):
             and editor.get('role') == 'textbox' and editor.get('editable') == 'true'
             and editor.get('label') == '询问 ChatGPT')
 
+
+_AUTOCOMPLETE_GHOST_RE = re.compile(r"(?:按\s*Tab\s*键接受|press\s*tab\s*to\s*accept)\s*$", re.IGNORECASE)
+
+
+def _real_draft_text(text):
+    cleaned = str(text or "").strip()
+    if not cleaned or _AUTOCOMPLETE_GHOST_RE.search(cleaned):
+        return ""
+    return cleaned
+
+
+def _strip_ghost_from_snapshot(snapshot):
+    if not isinstance(snapshot, dict):
+        return snapshot
+    editors = snapshot.get("editors")
+    if isinstance(editors, list):
+        for editor in editors:
+            if isinstance(editor, dict) and "input_text" in editor:
+                raw = str(editor.get("input_text") or "")
+                if raw.strip() and not _real_draft_text(raw):
+                    editor["input_text"] = ""
+    return snapshot
+
 PROBE_VISIBLE_ALERTS = """function () {
     const visible = e => !!(e.offsetWidth || e.offsetHeight || e.getClientRects().length);
     const alerts=[...document.querySelectorAll('[role=alert]')].filter(visible)
@@ -1541,7 +1564,7 @@ def _recover_late_gallery_load(page, legacy, request_path, request, evidence, la
     labels = {str(b.get(key,'')).strip().casefold() for b in snapshot.get('buttons',[])
               for key in ('text','label')}
     if (len(editors) != 1 or not _confirmed_composer(editors[0]) or editors[0].get('disabled')
-            or str(editors[0].get('input_text','')).strip()
+            or _real_draft_text(editors[0].get('input_text', ''))
             or any(label == '停止' or any(token in label for token in
                 ('stop generating','stop streaming','停止生成','停止流式','停止回答')) for label in labels)):
         raise RuntimeError(GALLERY_LOAD_PENDING + ': 保留草稿或活动生成，未重新加载或发送')
@@ -2347,10 +2370,16 @@ class ExistingConversation:
             _business_page_guard(self.page, self.legacy, snapshot)
             editors = snapshot.get('editors') or []
             if (len(editors) != 1 or not _confirmed_composer(editors[0]) or editors[0].get('disabled')
-                    or str(editors[0].get('input_text', '')).strip()):
+                    or _real_draft_text(editors[0].get('input_text', ''))):
                 raise RuntimeError('CHATGPT_COMPOSER_NOT_READY: 输入前页面状态变化；未发送')
         if argument is None:
-            return self.page.execute_javascript(script)
+            raw = self.page.execute_javascript(script)
+            if script == self.legacy.SNAPSHOT and isinstance(raw, str):
+                try:
+                    return json.dumps(_strip_ghost_from_snapshot(json.loads(raw)), ensure_ascii=False)
+                except Exception:
+                    return raw
+            return raw
         return self.page.execute_javascript(script, argument=argument)
 
     def find_by_css(self, selector, **kwargs):
@@ -2543,12 +2572,12 @@ def run_existing_conversation(legacy, request_path, request, *, recovery=False, 
                         'log in', 'sign in', '登录', '登入', 'sign up', '免费注册',
                         'something went wrong', 'failed to load', '加载失败', '网络错误'))
                         or len(editors) != 1 or editors[0].get('id') != 'pending-conversation-input'
-                        or str(editors[0].get('input_text', '')).strip() or time.monotonic() >= deadline):
+                        or _real_draft_text(editors[0].get('input_text', '')) or time.monotonic() >= deadline):
                     break
                 time.sleep(min(2, max(0, deadline - time.monotonic())))
                 snapshot = json.loads(page.execute_javascript(legacy.SNAPSHOT))
             # NEW_IMAGE mutates the page; probing must only read it.
-            response.update(status="completed", snapshot=snapshot)
+            response.update(status="completed", snapshot=_strip_ghost_from_snapshot(snapshot))
         else:
             _business_page_guard(page, legacy, snapshot)
             evidence = json.loads(page.execute_javascript(CHECK_UNSUBMITTED, argument=json.dumps(request, ensure_ascii=False)))
@@ -2571,7 +2600,7 @@ def run_existing_conversation(legacy, request_path, request, *, recovery=False, 
                     if (request.get('action')=='generate' and recovery is False and not locals().get('history_reloaded')
                             and deadline-time.monotonic()<60):
                         current_editors=snapshot.get('editors') or []
-                        if len(current_editors)==1 and not str(current_editors[0].get('input_text','')).strip():
+                        if len(current_editors)==1 and not _real_draft_text(current_editors[0].get('input_text', '')):
                             history_reloaded=True
                             page.navigate(target_url,load_timeout=0)
                             page=ensure_fixed_page_ready(xbot,page,legacy,request)
@@ -2586,7 +2615,7 @@ def run_existing_conversation(legacy, request_path, request, *, recovery=False, 
                 raise RuntimeError("UNKNOWN_EXTERNAL_REQUEST: 固定对话历史未确认或已有相同提示词；未再次发送")
             if len(editors) != 1 or not _confirmed_composer(editors[0]) or editors[0].get("disabled"):
                 raise RuntimeError("FACTORY_RPA_COMPOSER_NOT_READY: 固定对话输入框未就绪；未发送")
-            draft = re.sub(r"\s+", " ", str(editors[0].get("input_text", ""))).strip()
+            draft = re.sub(r"\s+", " ", _real_draft_text(editors[0].get("input_text", ""))).strip()
             if recovery == "send_ready":
                 checkpoint = json.loads((request_path.parent/"rpa_presubmit_checkpoint.json").read_text())
                 if ((evidence.get("turn_keys") != checkpoint.get("turn_keys") and not _approved_history_retry(request_path,request))

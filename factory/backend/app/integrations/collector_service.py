@@ -813,7 +813,12 @@ class CollectorService:
             current_entry = self._collection_entry_status(state, current)
             if any(run["task_id"] == task_id and run.get("error_code") == "UNKNOWN_EXTERNAL_REQUEST" for run in state["runs"]):
                 raise HTTPException(409, "UNKNOWN_EXTERNAL_REQUEST：历史外部请求未确认，不自动重发")
-            if any(batch["status"] in {"QUEUED", "RUNNING", "PAUSED"} and batch["active_task_id"] != task_id for batch in state.get("batches", [])):
+            if any(
+                batch["status"] in {"QUEUED", "RUNNING", "PAUSED"}
+                and batch["active_task_id"] != task_id
+                and (batch.get("summary") or {}).get("lane") != "production"
+                for batch in state.get("batches", [])
+            ):
                 raise HTTPException(409, "PRODUCTION_QUEUE_ACTIVE：请通过当前串行队列执行")
             if current_entry in {"COLLECTED", "REJECTED"}:
                 raise HTTPException(409, "ALREADY_COMPLETED")
@@ -927,10 +932,23 @@ class CollectorService:
             return
         await self.hub.broadcast(ProductionEvent(type="STAGE_STARTED", task_id=task_id, run_id=run_id, stage="collector", status="COLLECTING", message="开始真实 Collector"))
         loop = asyncio.get_running_loop()
+        event_lock, event_futures, process = asyncio.Lock(), [], {}
+        async def persist_event(event):
+            async with event_lock:
+                await self._event(task_id, run_id, event)
         def callback(event):
-            future = asyncio.run_coroutine_threadsafe(self._event(task_id, run_id, event), loop)
-            future.result(timeout=30)
-        process = {}
+            # ProcessRunner already writes each event to its durable local log.
+            # Database/UI backpressure must not stop pipe draining or kill the
+            # worker. Persist in order, then drain before the terminal mutation.
+            if event.get("type") in {"PROCESS_STARTED", "process_finished"}:
+                process.update({key: event[key] for key in ("command", "cwd", "pid", "stdout_log_path", "stderr_log_path",
+                    "exit_code", "termination_signal", "timed_out", "resource_info") if key in event})
+            event_futures.append(asyncio.run_coroutine_threadsafe(persist_event(copy.deepcopy(event)), loop))
+        async def drain_events():
+            results = await asyncio.gather(*(asyncio.wrap_future(future) for future in event_futures), return_exceptions=True)
+            return [value for value in results if isinstance(value, BaseException)]
+        event_errors = []
+        adapter_job = None
         try:
             options = {"on_event": callback, "cancel_event": self.active[run_id], "run_id": run_id}
             if ":download-resume:" in find((await asyncio.to_thread(self.repository.state)), "runs", run_id).get("idempotency_key", ""):
@@ -940,8 +958,12 @@ class CollectorService:
             if ":detection-resume:" in find((await asyncio.to_thread(self.repository.state)), "runs", run_id).get("idempotency_key", ""):
                 options["detection_resume"] = True
             self._history_guard(await asyncio.to_thread(self.repository.state), task_id)
-            raw = await self.adapter.collect_one(await asyncio.to_thread(self.context, task_id), **options)
-            process = raw.pop("_process", {})
+            adapter_job = asyncio.create_task(self.adapter.collect_one(await asyncio.to_thread(self.context, task_id), **options))
+            raw = await asyncio.shield(adapter_job)
+            process.update(raw.pop("_process", {}))
+            event_errors = await drain_events()
+            if event_errors:
+                raise event_errors[0]
             result = CollectorResult.model_validate(raw).model_dump(mode="json")
             context = await asyncio.to_thread(self.context, task_id)
             if any(result[key] != context[key] for key in context):
@@ -959,13 +981,19 @@ class CollectorService:
                 event_type = "STAGE_COMPLETED" if completed else "STAGE_FAILED"
         except asyncio.CancelledError:
             self.active[run_id].set()
+            if adapter_job is not None:
+                await asyncio.gather(adapter_job, return_exceptions=True)
+            await drain_events()
             phase = (await asyncio.to_thread(self.adapter.checkpoint, await asyncio.to_thread(self.context, task_id)))["phase"] if isinstance(self.adapter, LegacyCollectorAdapter) else "UNKNOWN_EXTERNAL_REQUEST"
             code = "DOWNLOAD_PENDING" if phase in {"DOWNLOAD_PENDING", "RESULT_READY", "SOURCE_VERIFICATION_READY"} else "PROCESS_INTERRUPTED" if phase in {"NOT_SUBMITTED", "SEMANTIC_RETRY_READY"} else "UNKNOWN_EXTERNAL_REQUEST"
             await asyncio.to_thread(self._fail, task_id, run_id, code, "服务停止；保留原任务和外部 ID，等待显式恢复", None, process, started)
             raise
         except Exception as exc:
+            if not event_errors:
+                event_errors = await drain_events()
             # Never persist arbitrary exception text from third-party API responses.
-            await asyncio.to_thread(self._fail, task_id, run_id, "INTEGRATION_ERROR", "Collector 集成异常：" + type(exc).__name__, None, process, started)
+            code = "PROCESS_EVENT_PERSISTENCE_FAILED" if event_errors else "INTEGRATION_ERROR"
+            await asyncio.to_thread(self._fail, task_id, run_id, code, "Collector 集成异常：" + type(exc).__name__, None, process, started)
             event_type = "STAGE_FAILED"
         finally:
             self.active.pop(run_id, None)

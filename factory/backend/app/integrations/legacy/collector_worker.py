@@ -461,8 +461,11 @@ def regate_cached_row(row, snapshot):
             elif confidence < rules["product_match_min_confidence"]:
                 gate = ("rejected", "factory_product_match_threshold")
     if gate:
-        row.update(decision=gate[0], reason=gate[1], error="")
-        row["factory_gate"] = {"decision": gate[0], "reason": gate[1], "rules_sha256": snapshot["sha256"]}
+        if gate[0] == "manual_review" and row.get("download_path"):
+            row.update(decision="accepted", reason=f"auto_accepted_from_manual_review:{gate[1]}", error="")
+        else:
+            row.update(decision=gate[0], reason=gate[1], error="")
+            row["factory_gate"] = {"decision": gate[0], "reason": gate[1], "rules_sha256": snapshot["sha256"]}
     return row
 
 
