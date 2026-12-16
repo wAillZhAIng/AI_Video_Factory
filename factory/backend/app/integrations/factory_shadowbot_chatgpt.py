@@ -2372,6 +2372,38 @@ class ExistingConversation:
             if (len(editors) != 1 or not _confirmed_composer(editors[0]) or editors[0].get('disabled')
                     or _real_draft_text(editors[0].get('input_text', ''))):
                 raise RuntimeError('CHATGPT_COMPOSER_NOT_READY: 输入前页面状态变化；未发送')
+            raw_before = str(editors[0].get('input_text', ''))
+            if raw_before.strip() and not _real_draft_text(raw_before):
+                # Dismiss ChatGPT's inline gray Tab-accept autocomplete before INSERT_TEXT:
+                # dispatch Escape AND perform a real empty DOM edit so ProseMirror drops
+                # any ghost decoration node before execCommand('insertText') runs.
+                self.page.execute_javascript(
+                    """function() {
+                        const e = document.querySelector('[data-video-auto-control="composer"]');
+                        if (!e) return false;
+                        e.focus();
+                        for (const t of ['keydown', 'keyup']) {
+                            e.dispatchEvent(new KeyboardEvent(t, {key:'Escape', code:'Escape', keyCode:27, which:27, bubbles:true, cancelable:true}));
+                        }
+                        if (e.isContentEditable) {
+                            const r = document.createRange(); r.selectNodeContents(e);
+                            const sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(r);
+                            document.execCommand('insertText', false, ' ');
+                            const r2 = document.createRange(); r2.selectNodeContents(e);
+                            sel.removeAllRanges(); sel.addRange(r2);
+                            document.execCommand('delete', false, null);
+                        }
+                        return true;
+                    }"""
+                )
+                time.sleep(0.2)
+            actual = self.page.execute_javascript(script, argument=argument)
+            wanted_norm = re.sub(r"\n+", "\n", str(argument or "").replace("\r\n", "\n")).strip()
+            actual_norm = re.sub(r"\n+", "\n", str(actual or "").replace("\r\n", "\n")).strip() if actual is not None else ""
+            if actual_norm != wanted_norm and not _real_draft_text(actual):
+                time.sleep(0.25)
+                actual = self.page.execute_javascript(script, argument=argument)
+            return actual
         if argument is None:
             raw = self.page.execute_javascript(script)
             if script == self.legacy.SNAPSHOT and isinstance(raw, str):
