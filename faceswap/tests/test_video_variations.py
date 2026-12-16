@@ -19,6 +19,7 @@ class VideoVariationTests(unittest.TestCase):
         seen_combos = set()
         seen_fx = set()
         seen_dirs = set()
+        seen_mirrors = set()
         for ordinal in range(1, 121):
             req = {
                 "task_id": "tsk-demo",
@@ -33,10 +34,22 @@ class VideoVariationTests(unittest.TestCase):
                 source_width=1080, source_height=1920, width=1080, height=1920,
             )
             enabled = tuple(plan["enabled_modules"])
-            self.assertGreaterEqual(len(enabled), 1)
-            self.assertLessEqual(len(enabled), 3)
+            self.assertGreaterEqual(len(enabled), 2)
+            self.assertLessEqual(len(enabled), 4)
+            self.assertIn("person_transform", enabled)
             self.assertIn("letter_watermark", enabled)
+            self.assertIsNotNone(plan["person_transform"])
             self.assertIsNotNone(plan["letter_watermark"])
+            pt = plan["person_transform"]
+            self.assertGreaterEqual(pt["shrink_ratio"], 0.05)
+            self.assertLessEqual(pt["shrink_ratio"], 0.15)
+            self.assertAlmostEqual(pt["scale"], 1.0 - pt["shrink_ratio"], places=4)
+            self.assertGreaterEqual(abs(pt["offset_x_px"]), 5)
+            self.assertLessEqual(abs(pt["offset_x_px"]), 10)
+            self.assertGreaterEqual(abs(pt["offset_y_px"]), 5)
+            self.assertLessEqual(abs(pt["offset_y_px"]), 10)
+            self.assertEqual(pt["scope"], "foreground_only")
+            seen_mirrors.add(bool(pt["mirror"]))
             seen_combos.add(enabled)
             if plan["person_tilt"] is not None:
                 angle = plan["person_tilt"]["angle_deg"]
@@ -75,6 +88,41 @@ class VideoVariationTests(unittest.TestCase):
         self.assertEqual(seen_combos, {c for c, _ in NON_EMPTY_COMBOS})
         self.assertEqual(seen_fx, set(TIMED_FX_TYPES))
         self.assertEqual(seen_dirs, {"left", "right"})
+        self.assertEqual(seen_mirrors, {True, False})
+
+    def test_person_transform_shrinks_mirrors_and_offsets_foreground_only(self):
+        w, h = 240, 420
+        plan = {
+            "schema": "video_variations.v1",
+            "seed": 99,
+            "enabled_modules": ["person_transform"],
+            "person_transform": {
+                "shrink_ratio": 0.10,
+                "scale": 0.90,
+                "mirror": True,
+                "offset_x_px": 8,
+                "offset_y_px": -6,
+                "anchor_ratio": [0.5, 1.0],
+                "scope": "foreground_only",
+            },
+            "person_tilt": None,
+            "timed_fx": None,
+            "letter_watermark": None,
+        }
+        fg = np.zeros((h, w, 3), dtype=np.uint8)
+        alpha = np.zeros((h, w), dtype=np.uint8)
+        # Asymmetric left-side patch so horizontal mirror moves it to the right side
+        fg[100:260, 40:90] = (20, 180, 220)
+        alpha[100:260, 40:90] = 255
+        renderer = VideoVariationRenderer(plan, source_width=w, source_height=h, width=w, height=h)
+        out_fg, out_alpha = renderer.apply_foreground(fg, alpha)
+        # Shrunk area should be roughly 0.9^2 = 0.81 of original
+        area_ratio = float(np.count_nonzero(out_alpha > 127)) / float(np.count_nonzero(alpha > 127))
+        self.assertGreater(area_ratio, 0.72)
+        self.assertLess(area_ratio, 0.90)
+        # Mirrored patch must now be on the right half (x > w/2), with left side transparent
+        self.assertEqual(int(out_alpha[150:220, 40:80].max()), 0)
+        self.assertGreater(int(out_alpha[:, w // 2:].max()), 200)
 
     def test_person_tilt_moves_foreground_only_and_leaves_background_level(self):
         plan = {

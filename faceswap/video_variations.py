@@ -21,13 +21,14 @@ import numpy as np
 
 SCHEMA_VERSION = "video_variations.v1"
 
-# Every clip MUST carry the continuous 3–6s rotating 2% opacity watermark,
+# Every clip MUST carry person_transform (5–15% foreground shrink + random mirror
+# + ±5–10px XY offset) and the continuous 3–6s rotating 2% opacity watermark,
 # randomly combined with person_tilt and/or timed_fx.
 NON_EMPTY_COMBOS: tuple[tuple[tuple[str, ...], float], ...] = (
-    (("letter_watermark",), 1.0),
-    (("person_tilt", "letter_watermark"), 1.5),
-    (("timed_fx", "letter_watermark"), 1.5),
-    (("person_tilt", "timed_fx", "letter_watermark"), 1.5),
+    (("person_transform", "letter_watermark"), 1.0),
+    (("person_transform", "person_tilt", "letter_watermark"), 1.5),
+    (("person_transform", "timed_fx", "letter_watermark"), 1.5),
+    (("person_transform", "person_tilt", "timed_fx", "letter_watermark"), 1.5),
 )
 
 TIMED_FX_TYPES: tuple[str, ...] = (
@@ -113,10 +114,27 @@ def build_variation_plan(
         "schema": SCHEMA_VERSION,
         "seed": seed,
         "enabled_modules": chosen,
+        "person_transform": None,
         "person_tilt": None,
         "timed_fx": None,
         "letter_watermark": None,
     }
+
+    if "person_transform" in chosen_set:
+        shrink_ratio = round(rng.uniform(0.05, 0.15), 4)
+        scale = round(1.0 - shrink_ratio, 4)
+        mirror = rng.random() < 0.5
+        offset_x_px = rng.choice((-1, 1)) * rng.randint(5, 10)
+        offset_y_px = rng.choice((-1, 1)) * rng.randint(5, 10)
+        plan["person_transform"] = {
+            "shrink_ratio": shrink_ratio,
+            "scale": scale,
+            "mirror": mirror,
+            "offset_x_px": offset_x_px,
+            "offset_y_px": offset_y_px,
+            "anchor_ratio": [0.5, 1.0],
+            "scope": "foreground_only",
+        }
 
     if "person_tilt" in chosen_set:
         direction = rng.choice(("left", "right"))
@@ -281,14 +299,40 @@ class VideoVariationRenderer:
         self.height = int(height)
         self._grain_rng = np.random.default_rng(int(plan.get("seed", 0)) ^ 0x5A17C0DE)
 
-        self._tilt_matrix: np.ndarray | None = None
+        self._fg_matrix: np.ndarray | None = None
+        transform_cfg = plan.get("person_transform")
         tilt_cfg = plan.get("person_tilt")
-        if tilt_cfg:
-            px, py = tilt_cfg.get("pivot_ratio", [0.5, 0.85])
-            center = (self.source_width * float(px), self.source_height * float(py))
-            self._tilt_matrix = cv2.getRotationMatrix2D(
-                center, float(tilt_cfg["angle_deg"]), float(tilt_cfg.get("scale", 1.035))
-            ).astype(np.float32)
+        if transform_cfg or tilt_cfg:
+            if transform_cfg:
+                ax, ay = transform_cfg.get("anchor_ratio", [0.5, 1.0])
+                center = (self.source_width * float(ax), self.source_height * float(ay))
+                scale = float(transform_cfg.get("scale", 1.0))
+                angle_deg = float(tilt_cfg["angle_deg"]) if tilt_cfg else 0.0
+                mirror = bool(transform_cfg.get("mirror", False))
+                dx = float(transform_cfg.get("offset_x_px", 0.0))
+                dy = float(transform_cfg.get("offset_y_px", 0.0))
+            else:
+                px, py = tilt_cfg.get("pivot_ratio", [0.5, 0.85])
+                center = (self.source_width * float(px), self.source_height * float(py))
+                scale = float(tilt_cfg.get("scale", 1.035))
+                angle_deg = float(tilt_cfg["angle_deg"])
+                mirror = False
+                dx, dy = 0.0, 0.0
+
+            m_rs = np.vstack([
+                cv2.getRotationMatrix2D(center, angle_deg, scale),
+                [0.0, 0.0, 1.0],
+            ])
+            m_t = np.array([[1.0, 0.0, dx], [0.0, 1.0, dy], [0.0, 0.0, 1.0]], dtype=np.float64)
+            if mirror:
+                m_flip = np.array(
+                    [[-1.0, 0.0, float(self.source_width - 1)], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                    dtype=np.float64,
+                )
+                combined = m_t @ m_rs @ m_flip
+            else:
+                combined = m_t @ m_rs
+            self._fg_matrix = combined[:2, :].astype(np.float32)
 
         self._fx_cfg = plan.get("timed_fx")
         self._vignette_f32: np.ndarray | None = None
@@ -409,18 +453,18 @@ class VideoVariationRenderer:
         return rois
 
     def apply_foreground(self, fg: np.ndarray, alpha: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """Tilt ONLY the person foreground (RGB + Alpha together); background stays level."""
-        if self._tilt_matrix is None:
+        """Apply foreground-only transforms (shrink, mirror, XY offset, optional tilt) to RGB + Alpha."""
+        if self._fg_matrix is None:
             return fg, alpha
-        tilted_fg = cv2.warpAffine(
-            fg, self._tilt_matrix, (self.source_width, self.source_height),
+        warped_fg = cv2.warpAffine(
+            fg, self._fg_matrix, (self.source_width, self.source_height),
             flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE,
         )
-        tilted_alpha = cv2.warpAffine(
-            alpha, self._tilt_matrix, (self.source_width, self.source_height),
+        warped_alpha = cv2.warpAffine(
+            alpha, self._fg_matrix, (self.source_width, self.source_height),
             flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0,
         )
-        return tilted_fg, tilted_alpha
+        return warped_fg, warped_alpha
 
     def apply_composite(self, frame: np.ndarray, frame_idx: int) -> np.ndarray:
         """Apply timed FX (only inside its window) and 2% random letter watermark."""
