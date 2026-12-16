@@ -2119,8 +2119,10 @@ def _changed_matting_candidate(
         except OSError:
             continue
         # VFR TikTok clips often report r_frame_rate=60 while Jianying quantizes
-        # *_0_<duration_us>.mp4 to ~30fps (~33ms); match _wait_for_matting_artifacts' 50ms tolerance.
-        frame_period_us = max(50_000, round(2_000_000 / float(source_info["fps"])))
+        # *_0_<duration_us>.mp4 to a frame boundary; allow the same 100ms
+        # duration tolerance as the validated export. Exact source hashes and
+        # full media/Alpha checks remain mandatory after candidate selection.
+        frame_period_us = max(100_000, round(2_000_000 / float(source_info["fps"])))
         duration_match = re.search(r"_0_(\d+)\.mp4$", video.name, flags=re.IGNORECASE)
         if not duration_match:
             continue
@@ -2395,6 +2397,7 @@ def _validate_pixel_mask_sequence(
         "mocf_path": str(Path(mocf_path).resolve()) if mocf_path is not None else None,
         "sampled_masks": sample_evidence,
         "ordered_paths": [str(path) for _, path in ordered],
+        "ordered_ts": ordered_ts,
     }
 
 
@@ -2408,6 +2411,7 @@ def _wait_for_matting_artifacts(
     started_ns: int,
     poll: float = 3.0,
     tries: int | None = None,
+    timeout_seconds: float = 600.0,
     progress_cb=None,
     source_path: Path | None = None,
 ) -> dict:
@@ -2415,7 +2419,8 @@ def _wait_for_matting_artifacts(
     previous = None
     stable_polls = 0
     attempts = 0
-    while tries is None or attempts < tries:
+    deadline = time.monotonic() + timeout_seconds
+    while (tries is None or attempts < tries) and time.monotonic() < deadline:
         candidate = _changed_matting_candidate(
             draft_root, baseline, started_ns=started_ns, source_info=source_info
         )
@@ -2667,11 +2672,13 @@ def _resolve_export_target(dlg_name: str, src_stem: str) -> Path:
     return target
 
 
-def _wait_for_export_file(path: Path, *, started_ns: int, poll: float = 1.0) -> Path:
+def _wait_for_export_file(path: Path, *, started_ns: int, poll: float = 1.0,
+                          timeout_seconds: float = 1200.0) -> Path:
     """Wait for the exact requested export path to appear and stop changing."""
     previous: tuple[int, int] | None = None
     stable = 0
-    while True:
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
         try:
             stat = path.stat()
         except FileNotFoundError:
@@ -2696,6 +2703,7 @@ def _wait_for_export_file(path: Path, *, started_ns: int, poll: float = 1.0) -> 
             stable = 0
         time.sleep(poll)
 
+    raise TimeoutError(f"JIAN_YING_EXPORT_FILE_TIMEOUT: {path}")
 
 def _validate_exported_mov(
     path: Path,
@@ -3204,7 +3212,10 @@ def _export_mov(
 
     # Wait for a single, named export dialog.
     wait_attempts = 0
+    dialog_deadline = time.monotonic() + 120.0
     while True:
+        if time.monotonic() >= dialog_deadline:
+            raise TimeoutError("JIAN_YING_EXPORT_DIALOG_TIMEOUT")
         win_names_out, win_error = _as(
             f'tell application "System Events" to tell process "{JIANYING_APP}" '
             f'to get name of every window'
@@ -3335,7 +3346,10 @@ def _export_mov(
     time.sleep(3.0)
     prev_stat = None
     stable_hits = 0
+    export_deadline = time.monotonic() + 1200.0
     while True:
+        if time.monotonic() >= export_deadline:
+            raise TimeoutError("JIAN_YING_EXPORT_COMPLETION_TIMEOUT")
         win_names_out, _ = _as(
             f'tell application "System Events" to tell process "{JIANYING_APP}" '
             f'to get name of every window'
@@ -3559,25 +3573,69 @@ def _mov_to_prores4444(
     temp_root = tempfile.TemporaryDirectory(prefix=".jianying-alpha-", dir=str(out.parent)) if mask_evidence else None
     try:
         if mask_evidence:
-            raw_masks_path = Path(temp_root.name) / "masks.gray"
-            with raw_masks_path.open("wb") as stream:
-                for mask_path in mask_evidence["ordered_paths"]:
+            ordered_paths = mask_evidence["ordered_paths"]
+            ordered_ts = mask_evidence.get("ordered_ts") or []
+            input_rate = Fraction(float(mask_evidence["mask_fps"])).limit_denominator(100_000)
+            output_rate = Fraction(str(fps)).limit_denominator(100_000)
+            # Detect VFR mask sequences whose per-frame timestamps drift from uniform CFR.
+            use_vfr_concat = False
+            if len(ordered_ts) == len(ordered_paths) and len(ordered_ts) >= 2:
+                ts0, ts1 = int(ordered_ts[0]), int(ordered_ts[-1])
+                span_us = ts1 - ts0
+                if span_us > 0:
+                    n_ts = len(ordered_ts)
+                    max_drift_us = max(
+                        abs((int(ordered_ts[i]) - ts0) - (i / (n_ts - 1)) * span_us)
+                        for i in range(n_ts)
+                    )
+                    if max_drift_us > 20_000:  # >20ms drift vs uniform CFR
+                        use_vfr_concat = True
+
+            if use_vfr_concat:
+                pgm_header = f"P5\n{_PIXEL_MASK_WIDTH} {_PIXEL_MASK_HEIGHT}\n255\n".encode("ascii")
+                concat_path = Path(temp_root.name) / "masks.ffconcat"
+                concat_lines = ["ffconcat version 1.0"]
+                default_step_s = max(1e-6, 1.0 / float(input_rate))
+                for idx, mask_path in enumerate(ordered_paths):
                     data = Path(mask_path).read_bytes()
                     if len(data) != _PIXEL_MASK_BYTES:
                         raise RuntimeError("JIAN_YING_PIXEL_MASK_SHAPE_CHANGED")
-                    stream.write(data)
-            input_rate = Fraction(float(mask_evidence["mask_fps"])).limit_denominator(100_000)
-            output_rate = Fraction(str(fps)).limit_denominator(100_000)
+                    pgm_name = f"m_{idx:06d}.pgm"
+                    (Path(temp_root.name) / pgm_name).write_bytes(pgm_header + data)
+                    concat_lines.append(f"file '{pgm_name}'")
+                    if idx + 1 < len(ordered_ts):
+                        step_s = max(1e-6, (int(ordered_ts[idx + 1]) - int(ordered_ts[idx])) / 1_000_000.0)
+                    else:
+                        step_s = default_step_s
+                    concat_lines.append(f"duration {step_s:.6f}")
+                # Repeat final file per ffconcat spec so last frame's duration is honored.
+                concat_lines.append(f"file 'm_{len(ordered_paths) - 1:06d}.pgm'")
+                concat_path.write_text("\n".join(concat_lines) + "\n", encoding="utf-8")
+                mask_input_args = ["-f", "concat", "-safe", "0", "-i", str(concat_path)]
+            else:
+                raw_masks_path = Path(temp_root.name) / "masks.gray"
+                with raw_masks_path.open("wb") as stream:
+                    for mask_path in ordered_paths:
+                        data = Path(mask_path).read_bytes()
+                        if len(data) != _PIXEL_MASK_BYTES:
+                            raise RuntimeError("JIAN_YING_PIXEL_MASK_SHAPE_CHANGED")
+                        stream.write(data)
+                mask_input_args = [
+                    "-f", "rawvideo", "-pixel_format", "gray",
+                    "-video_size", f"{_PIXEL_MASK_WIDTH}x{_PIXEL_MASK_HEIGHT}",
+                    "-framerate", f"{input_rate.numerator}/{input_rate.denominator}",
+                    "-i", str(raw_masks_path),
+                ]
             # Use the SHA256-verified uncorrupted source RGB (mask_source_copy) on the
             # exact same fps=output_rate:start_time=0 timeline as the raw pixel masks.
             # JianyingPro's own 60fps + 一键超清 MOV export can bake a 2x-speed-shifted
             # black cutout into RGB pixels when upsampling 30fps fine-matted clips.
             rgb_source = Path(mask_source_copy) if mask_source_copy and Path(mask_source_copy).is_file() else mov
             filter_graph = (
-                f"[1:v]fps={output_rate.numerator}/{output_rate.denominator}:start_time=0,"
+                f"[1:v]setpts=PTS-STARTPTS,fps={output_rate.numerator}/{output_rate.denominator}:start_time=0,"
                 f"tpad=stop_mode=clone:stop_duration=2.0,"
                 f"scale={width}:{height}:flags=bilinear,setpts=PTS-STARTPTS,format=gray[alpha];"
-                f"[0:v]fps={output_rate.numerator}/{output_rate.denominator}:start_time=0,"
+                f"[0:v]setpts=PTS-STARTPTS,fps={output_rate.numerator}/{output_rate.denominator}:start_time=0,"
                 f"tpad=stop_mode=clone:stop_duration=2.0,"
                 f"scale={width}:{height}:flags=lanczos,setpts=PTS-STARTPTS,format=yuv444p10le[rgb];"
                 "[rgb][alpha]alphamerge=shortest=1,format=yuva444p10le[outv]"
@@ -3585,10 +3643,7 @@ def _mov_to_prores4444(
             cmd = [
                 ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
                 "-i", str(rgb_source),
-                "-f", "rawvideo", "-pixel_format", "gray",
-                "-video_size", f"{_PIXEL_MASK_WIDTH}x{_PIXEL_MASK_HEIGHT}",
-                "-framerate", f"{input_rate.numerator}/{input_rate.denominator}",
-                "-i", str(raw_masks_path),
+                *mask_input_args,
                 "-filter_complex_threads", "0", "-filter_complex", filter_graph,
                 "-map", "[outv]", "-frames:v", str(nb_frames), "-fps_mode", "passthrough",
                 "-c:v", "prores_ks", "-profile:v", "4", "-threads", "0",
@@ -3791,6 +3846,10 @@ def _run_jianying_fine_ui_locked(
         raise ValueError("output must be .mov (ProRes 4444 with alpha)")
 
     started = __import__("time").perf_counter()
+    checkpoint_path = out.parent / "export-checkpoint.json"
+    if checkpoint_path.is_file():
+        checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+        return _complete_export_checkpoint(src, out, checkpoint, ffmpeg=ffmpeg, ffprobe=ffprobe, progress=progress)
 
     _wait_for_rpa_foreground_quiet()
     if not _jianying_ui_responsive(timeout=6.0):
@@ -3849,6 +3908,37 @@ def _run_jianying_fine_ui_locked(
         source_height=int(import_evidence["timeline_source_height"]),
         ffprobe=ffprobe,
     )
+    checkpoint = {
+        "schema": "jianying.export-checkpoint.v1", "source_sha256": _sha256_file(src),
+        "export_sha256": _sha256_file(mov), "export_path": str(mov),
+        "import_evidence": import_evidence, "draft_root": str(draft_root),
+        "baseline": matting_baseline, "before_matting": before_matting,
+        "matting_started_ns": matting_started_ns, "export_wait_seconds": export_wait_seconds,
+        "export_validation": export_validation,
+    }
+    checkpoint_path = out.parent / "export-checkpoint.json"
+    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = checkpoint_path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(checkpoint, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary.replace(checkpoint_path)
+    return _complete_export_checkpoint(src, out, checkpoint, ffmpeg=ffmpeg, ffprobe=ffprobe, progress=progress)
+
+
+def _complete_export_checkpoint(src, out, checkpoint, *, ffmpeg, ffprobe, progress=None):
+    started = time.perf_counter()
+    if (checkpoint.get("schema") != "jianying.export-checkpoint.v1"
+            or _sha256_file(src) != checkpoint.get("source_sha256")):
+        raise RuntimeError("JIAN_YING_EXPORT_CHECKPOINT_SOURCE_CHANGED")
+    mov = Path(checkpoint["export_path"])
+    if _sha256_file(mov) != checkpoint.get("export_sha256"):
+        raise RuntimeError("JIAN_YING_EXPORT_CHECKPOINT_MEDIA_CHANGED")
+    import_evidence = checkpoint["import_evidence"]
+    draft_root = Path(checkpoint["draft_root"])
+    matting_baseline = {key: tuple(value) for key, value in checkpoint["baseline"].items()}
+    before_matting = checkpoint["before_matting"]
+    matting_started_ns = checkpoint["matting_started_ns"]
+    export_wait_seconds = checkpoint["export_wait_seconds"]
+    export_validation = checkpoint["export_validation"]
     artifact_evidence = _wait_for_matting_artifacts(
         draft_root, matting_baseline,
         source_info={
