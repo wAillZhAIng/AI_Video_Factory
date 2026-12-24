@@ -16,7 +16,8 @@ import time
 if __package__:
     from .video_worker import base_result, digest, emit, load_legacy, safe, write_json
     from app.integrations.media_contract import (command, composition_mother_identity, decode_verify, paired_verify, probe,
-                                                 verify_composition_audio, verify_composition_timeline)
+                                                 verify_composition_audio, verify_composition_timeline,
+                                                 verify_reconstructed_composition)
     from app.integrations.factory_background_composition import render_background
     from app.integrations.file_lock import lock_file
 else:
@@ -26,7 +27,8 @@ else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
     from video_worker import base_result, digest, emit, load_legacy, safe, write_json
     from app.integrations.media_contract import (command, composition_mother_identity, decode_verify, paired_verify, probe,
-                                                 verify_composition_audio, verify_composition_timeline)
+                                                 verify_composition_audio, verify_composition_timeline,
+                                                 verify_reconstructed_composition)
     from app.integrations.factory_background_composition import render_background
     from app.integrations.file_lock import lock_file
 
@@ -70,7 +72,7 @@ def readiness(config):
     encoders = subprocess.check_output(["ffmpeg", "-hide_banner", "-encoders"], timeout=10).decode()
     filter_names = {line.split()[1] for line in filters.splitlines() if len(line.split()) > 1}
     encoder_names = {line.split()[1] for line in encoders.splitlines() if len(line.split()) > 1}
-    ready = {"overlay", "alphamerge", "scale", "loop"} <= filter_names and {"libx264", "alac"} <= encoder_names
+    ready = {"overlay", "alphamerge", "scale", "loop"} <= filter_names and {"libx264", "aac"} <= encoder_names
     result.update(status="READY" if ready else "NOT_CONNECTED", metadata={"business_executed": False,
         "paid_requests": 0, "checks": [
             {"name": "VideoFusion Studio", "status": "READY" if ready else "MISSING", "ok": ready,
@@ -197,7 +199,8 @@ def _faceswap_identity_part(faceswap_cfg):
     }
 
 
-def _render_with_faceswap(faceswap_cfg, *, rgb, alpha, background, rgb_sha256, alpha_sha256, bg_sha256,
+def _render_with_faceswap(faceswap_cfg, *, rgb, alpha, background, original, storage,
+                          rgb_sha256, alpha_sha256, bg_sha256, source_sha256, has_source_audio,
                           output, work, root, width, height, source_width, source_height,
                           fps, frame_count, crf, context):
     # Keep the venv python symlink intact (do not .resolve()) so Python sees pyvenv.cfg / site-packages.
@@ -219,6 +222,12 @@ def _render_with_faceswap(faceswap_cfg, *, rgb, alpha, background, rgb_sha256, a
         "alpha_sha256": alpha_sha256,
         "background_path": str(background),
         "background_sha256": bg_sha256,
+        "audio_source_path": str(original),
+        "source_sha256": source_sha256,
+        "has_source_audio": bool(has_source_audio),
+        "storage_root": str(storage),
+        "dedup_v2": True,
+        "target_fps": 30.0,
         "output_path": str(output),
         "work_dir": str(work),
         "cache_root": str(faceswap_cfg["cache_root"]),
@@ -297,7 +306,7 @@ def compose(context, directory, storage, config):
     identity = hashlib.sha256(json.dumps({"task_id": context["task_id"], "context_id": context["context_id"],
         "person_asset_id": person["id"], "background_asset_id": background["id"], "job": context.get("job"),
         "inputs": [sha for _, sha in files], "settings": settings, "implementation": fingerprint,
-        "faceswap": faceswap_identity},
+        "faceswap": faceswap_identity, "dedup_pipeline": "tier_b_v2" if faceswap_cfg.get("enabled") else "legacy"},
         sort_keys=True).encode()).hexdigest()
     root = directory / "compositions" / identity
     if root.exists():
@@ -310,36 +319,52 @@ def compose(context, directory, storage, config):
         return manifest, root, True
 
     root.parent.mkdir(parents=True, exist_ok=True)
-    scale = settings["short_side"] / min(media["width"], media["height"])
-    width, height = (max(2, round(media[key] * scale / 2) * 2) for key in ("width", "height"))
+    if faceswap_cfg.get("enabled"):
+        # Standardize exact 9:16 (1080x1920) or 16:9 (1920x1080) to eliminate odd source aspect ratios (e.g. 1080x1926)
+        short = max(2, round(settings["short_side"] / 2) * 2)
+        long_side = max(2, round((short * 16 / 9) / 2) * 2)
+        width, height = (short, long_side) if media["height"] >= media["width"] else (long_side, short)
+    else:
+        scale = settings["short_side"] / min(media["width"], media["height"])
+        width, height = (max(2, round(media[key] * scale / 2) * 2) for key in ("width", "height"))
     with TemporaryDirectory(prefix="." + identity + ".", dir=root.parent) as staging:
         work = Path(staging)
         output = work / "Composite.mp4"
-        visual = work / "Visual.mp4" if media["audio"] else output
+        reconstructed = False
         if faceswap_cfg.get("enabled"):
-            emit(context, "compose", "正在执行流式换脸与人像/背景一体化合成（Scheme A）", progress=20)
+            emit(context, "compose", "正在执行 Tier-B 一体化换脸、动态背景、音频重配与时间轴重构（30fps）", progress=20)
             render = _render_with_faceswap(
-                faceswap_cfg, rgb=rgb, alpha=alpha, background=still,
-                rgb_sha256=person["sha256"], alpha_sha256=reference["alpha_sha256"], bg_sha256=background["sha256"],
-                output=visual, work=work, root=root, width=width, height=height,
+                faceswap_cfg, rgb=rgb, alpha=alpha, background=still, original=original, storage=storage,
+                rgb_sha256=person["sha256"], alpha_sha256=reference["alpha_sha256"],
+                bg_sha256=background["sha256"], source_sha256=reference["source_sha256"],
+                has_source_audio=bool(media["audio"]),
+                output=output, work=work, root=root, width=width, height=height,
                 source_width=media["width"], source_height=media["height"],
                 fps=media["fps_rational"], frame_count=media["frame_count"],
                 crf=settings["crf"], context=context,
             )
             fs_receipt = render.get("faceswap_receipt") or {}
+            reconstructed = bool(fs_receipt.get("timeline_reconstructed"))
+            audio = fs_receipt.get("audio_reconstruction") if reconstructed else (
+                mux_audio(output, rgb, original, media, output) if media["audio"] else None
+            )
         else:
+            visual = work / "Visual.mp4" if media["audio"] else output
             emit(context, "compose", "VideoFusion Studio 正在叠加人像与背景", progress=20)
             render = render_background(rgb=rgb, alpha=alpha, background=still, output=visual, width=width, height=height,
                 fps=media["fps_rational"], frame_count=media["frame_count"], source_width=media["width"],
                 source_height=media["height"], crf=settings["crf"])
             fs_receipt = None
-        audio = mux_audio(visual, rgb, original, media, output) if media["audio"] else None
-        if audio:
-            visual.unlink()
-        emit(context, "compose", "校验成片逐帧时间轴、完整解码与音轨", progress=90)
+            audio = mux_audio(visual, rgb, original, media, output) if media["audio"] else None
+            if audio:
+                visual.unlink()
+        emit(context, "compose", "校验成片完整解码、封装规范与音画合规", progress=90)
         output_media = probe(output)
         decode_verify(output)
-        timeline = verify_composition_timeline(output, media, output_media)
+        if reconstructed:
+            timeline = verify_reconstructed_composition(output, media, output_media, expected_size=(width, height), expected_fps=30.0)
+        else:
+            timeline = verify_composition_timeline(output, media, output_media)
         if ((output_media["width"], output_media["height"], output_media["codec"]) != (width, height, "h264")
                 or any(digest(path) != expected for path, expected in files)):
             raise ValueError("videofusion_composition_media_changed_or_output_invalid")
@@ -353,6 +378,7 @@ def compose(context, directory, storage, config):
             "input_verification": "verified_videofusion_import" if imported_evidence else "complete_decode_and_alignment",
             "new_comfy_submissions": 0, "output_sha256": digest(output), "source_media": media,
             "output_media": output_media, **source_inputs, "audio_validation": audio, "timeline_validation": timeline,
+            "timeline_reconstructed": reconstructed, "dedup_pipeline": "tier_b_v2" if reconstructed else "legacy",
             "alpha_mode": "straight", "full_decode_verified": True, "created_at": time.time()}
         if fs_receipt:
             manifest["faceswap"] = {

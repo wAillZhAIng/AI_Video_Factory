@@ -54,13 +54,20 @@ class ProductionReadiness:
         self.cached = None
         self.checked = 0
         self.cache_scope = None
+        self._cache_by_scope: dict[tuple, tuple[float, dict]] = {}
         self.config_generation = 0
         self.lock = asyncio.Lock()
+        self._lane_locks = {
+            "collector": asyncio.Lock(),
+            "production": asyncio.Lock(),
+            "full": asyncio.Lock(),
+        }
         self.preparation_id = None
 
     def invalidate_model_config(self):
         self.config_generation += 1
         self.cached = None
+        self._cache_by_scope.clear()
 
     async def queue_tiktok_preparation(self):
         if self.preparation_id:
@@ -155,14 +162,29 @@ class ProductionReadiness:
             finally:
                 self.preparation_id = None
                 self.cached = None
+                self._cache_by_scope.clear()
+
+    def _lane_for_stage(self, stage: str | None) -> str:
+        if stage in {"collector", "analysis"}:
+            return "collector"
+        if stage is not None:
+            return "production"
+        return "full"
 
     async def check(self, refresh=False, stage=None, task_id=None):
         if stage is not None and stage not in STAGE_REQUIREMENTS:
             raise HTTPException(422, "INVALID_PRODUCTION_STAGE")
-        async with self.lock:
-            scope = (stage, task_id)
-            if self.cached and self.cache_scope == scope and not refresh and time.monotonic() - self.checked < 15:
-                return self.cached
+        scope = (stage, task_id)
+        if not refresh:
+            cached_entry = self._cache_by_scope.get(scope)
+            if cached_entry is not None and time.monotonic() - cached_entry[0] < 15:
+                return cached_entry[1]
+        lane_lock = self._lane_locks[self._lane_for_stage(stage)]
+        async with lane_lock:
+            if not refresh:
+                cached_entry = self._cache_by_scope.get(scope)
+                if cached_entry is not None and time.monotonic() - cached_entry[0] < 15:
+                    return cached_entry[1]
             config_generation = self.config_generation
             stages = [stage] if stage else STAGE_REQUIREMENTS
             required = set().union(*(stage_requirements(
@@ -231,9 +253,11 @@ class ProductionReadiness:
                       "status": "READY" if not missing else "WAITING_MANUAL" if any(row["status"] == "WAITING_MANUAL" for row in missing) else "MISSING",
                       "business_executed": False, "paid_requests": 0}
             if self.config_generation == config_generation:
+                now_mono = time.monotonic()
                 self.cached = result
-                self.checked = time.monotonic()
+                self.checked = now_mono
                 self.cache_scope = scope
+                self._cache_by_scope[scope] = (now_mono, result)
             return result
 
     @staticmethod

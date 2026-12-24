@@ -65,6 +65,9 @@ class SourceQueueGuards:
         if status == "RUNNING" and batch.get("active_task_id") == task_id:
             return True
         items = [item for item in batch.get("items", []) if item.get("task_id") == task_id]
+        if items and (batch.get("summary") or {}).get("lane") == "collector":
+            return any(item.get("status") in {"QUEUED", "RUNNING", "CREATED", "PAUSED"}
+                       for item in items)
         if items:
             return any(
                 item.get("status") in {"QUEUED", "RUNNING", "CREATED", "PAUSED"}

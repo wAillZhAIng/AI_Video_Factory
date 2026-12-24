@@ -527,7 +527,12 @@ def alpha_quality_gate(timing: dict) -> dict:
     }
 
 
-def _verified_jianying_export_profile(export: dict | None) -> bool:
+def _verified_jianying_export_profile(
+    export: dict | None,
+    *,
+    source_width: int | None = None,
+    source_height: int | None = None,
+) -> bool:
     """Require named UI readback and actual orientation-aware 1080P/60 output."""
     if not isinstance(export, dict):
         return False
@@ -552,8 +557,24 @@ def _verified_jianying_export_profile(export: dict | None) -> bool:
         ui_rate_ok = float(rate) == 60.0
     except ValueError:
         ui_rate_ok = False
+    dims_ok = (width, height) in {(1920, 1080), (1080, 1920)}
+    if not dims_ok:
+        sw = source_width if source_width is not None else export.get("source_width")
+        sh = source_height if source_height is not None else export.get("source_height")
+        try:
+            sw_i, sh_i = int(sw or 0), int(sh or 0)
+        except (TypeError, ValueError):
+            sw_i, sh_i = 0, 0
+        if sw_i > 0 and sh_i > 0:
+            if sw_i > sh_i:
+                exp_w = max(2, int(round(sw_i * (1080.0 / sh_i) / 2.0)) * 2)
+                exp_h = 1080
+            else:
+                exp_w = 1080
+                exp_h = max(2, int(round(sh_i * (1080.0 / sw_i) / 2.0)) * 2)
+            dims_ok = abs(width - exp_w) <= 2 and abs(height - exp_h) <= 2
     return (
-        (width, height) in {(1920, 1080), (1080, 1920)}
+        dims_ok
         and abs(fps - 60.0) <= 0.01
         and abs(average_fps - 60.0) <= 0.01
         and duration > 0 and expected > 0 and delta <= tolerance
@@ -603,7 +624,11 @@ def matting_job(job_id: str, media_id: str, options: dict | None = None) -> None
             raise RequestError("JIAN_YING_TIMELINE_SOURCE_HASH_MISMATCH")
         if timing.get("alpha_verified") is not True or timing.get("alpha_source") not in JIAN_YING_ALPHA_SOURCES:
             raise RequestError("JIAN_YING_ALPHA_UNVERIFIED")
-        if not _verified_jianying_export_profile(timing.get("jianying_export_validation")):
+        if not _verified_jianying_export_profile(
+            timing.get("jianying_export_validation"),
+            source_width=timing.get("timeline_source_width"),
+            source_height=timing.get("timeline_source_height"),
+        ):
             raise RequestError("JIAN_YING_EXPORT_PROFILE_UNVERIFIED")
         result = job_dir / "result.mov"
         if not result.is_file() or result.stat().st_size <= 0:

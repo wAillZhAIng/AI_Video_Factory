@@ -356,11 +356,33 @@ def factory_video_frames(directory: Path, task_id: str):
         module.capture_product_preview_frames = original
 
 
-def presence_from_receipt(receipt, threshold, inputs, rules_sha256):
+def _parse_json_object_text(raw):
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
     try:
-        payload = json.loads(receipt.get("content") or "null")
-    except (TypeError, ValueError):
-        payload = None
+        parsed = json.loads(text)
+        return parsed if isinstance(parsed, dict) else None
+    except ValueError:
+        pass
+    if text.startswith("```"):
+        text = text.split("\n", 1)[1] if "\n" in text else ""
+        if text.rstrip().endswith("```"):
+            text = text.rstrip()[:-3]
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        parsed = json.loads(text[start : end + 1])
+        return parsed if isinstance(parsed, dict) else None
+    except ValueError:
+        return None
+
+
+def presence_from_receipt(receipt, threshold, inputs, rules_sha256):
+    payload = _parse_json_object_text(receipt.get("content"))
     fields, evidence = {}, {}
     for subject in ("overlay", "watermark", "subtitle"):
         item = payload.get(subject) if isinstance(payload, dict) else None
@@ -698,7 +720,40 @@ def factory_paid_requests(storage_root: Path, task_id: str, outcome: dict, *, ev
 
     def save_receipt(response, body, request, kind, request_key, *, http_error=False):
         try:
-            payload = json.loads(body.decode("utf-8"))
+            decoded_text = body.decode("utf-8")
+            if decoded_text.lstrip().startswith("data:"):
+                parts, cid, cmodel, finish_reason, cusage = [], None, None, None, {}
+                for line in decoded_text.splitlines():
+                    stripped = line.strip()
+                    if not stripped.startswith("data:"):
+                        continue
+                    data_text = stripped[5:].strip()
+                    if not data_text or data_text == "[DONE]":
+                        continue
+                    try:
+                        chunk = json.loads(data_text)
+                    except ValueError:
+                        continue
+                    if not isinstance(chunk, dict):
+                        continue
+                    if isinstance(chunk.get("id"), str) and not cid:
+                        cid = chunk["id"]
+                    if isinstance(chunk.get("model"), str) and not cmodel:
+                        cmodel = chunk["model"]
+                    if isinstance(chunk.get("usage"), dict):
+                        cusage = chunk["usage"]
+                    c_choices = chunk.get("choices")
+                    if isinstance(c_choices, list) and c_choices and isinstance(c_choices[0], dict):
+                        if c_choices[0].get("finish_reason") is not None:
+                            finish_reason = c_choices[0].get("finish_reason")
+                        delta = c_choices[0].get("delta")
+                        if isinstance(delta, dict) and isinstance(delta.get("content"), str):
+                            parts.append(delta["content"])
+                payload = {"id": cid, "model": cmodel, "choices": [{"index": 0, "message": {"role": "assistant", "content": "".join(parts)}, "finish_reason": finish_reason}]}
+                if cusage:
+                    payload["usage"] = cusage
+            else:
+                payload = json.loads(decoded_text)
         except (UnicodeError, ValueError):
             payload = {}
         if not isinstance(payload, dict):

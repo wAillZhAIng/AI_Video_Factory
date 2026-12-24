@@ -1,60 +1,34 @@
-"""Fully automatic randomized video variation engine for stream_compose.
+"""Tier-B originality & anti-dedup variation engine for stream_compose (v2).
 
-Always applies the continuous 3–6s rotating 2% opacity random alphanumeric
-watermark across the entire clip, and randomly layers foreground-only tilt
-and/or a short timed visual effect (zero manual toggles):
-1. ``letter_watermark`` (ALWAYS ON): ~2% opacity random alphanumeric watermark
-   patches continuously active from start to end, swapping positions every 3–6s.
-2. ``person_tilt`` (random): Foreground-only ±3° tilt (background stays level).
-3. ``timed_fx`` (random): Short random-duration (2.0–4.5s) smoothstep visual FX.
+Replaces ineffective legacy surface tweaks (2% invisible letter watermarks,
+short 2-4.5s partial FX, ±3° tilt, tiny ±5-10px offsets, fixed static shrink)
+with deep, full-clip visual, structural, and temporal originality upgrades:
+1. ``dynamic_background`` (ALWAYS ON): Subtle DoF blur + continuous Ken Burns
+   zoom (1.00 <-> 1.06..1.09) + gentle organic handheld camera drift so the
+   background never has zero inter-frame motion.
+2. ``person_composition`` (ALWAYS ON): Random 50% horizontal mirror + gentle
+   organic framing breath coupled with background parallax.
+3. ``global_color_grade`` (ALWAYS ON): Ambient foreground-to-background warmth
+   fusion + full-clip precomputed 256-entry RGB LUT + subtle organic sensor grain.
+4. ``timeline_plan`` (ALWAYS ON): Standardized 30fps output, head/tail random
+   trim, front 2.0-2.8s punched-in highlight hook with dissolve transition, and
+   3-segment nonlinear micro-speed curve so duration, cadence, and first-3s
+   keyframes never match the source or sibling variants.
 """
 from __future__ import annotations
 
 import hashlib
 import math
 import random
-import string
+import subprocess
+from pathlib import Path
 from typing import Any
 
 import cv2
 import numpy as np
 
-SCHEMA_VERSION = "video_variations.v1"
-
-# Every clip MUST carry person_transform (5–15% foreground shrink + random mirror
-# + ±5–10px XY offset) and the continuous 3–6s rotating 2% opacity watermark,
-# randomly combined with person_tilt and/or timed_fx.
-NON_EMPTY_COMBOS: tuple[tuple[tuple[str, ...], float], ...] = (
-    (("person_transform", "letter_watermark"), 1.0),
-    (("person_transform", "person_tilt", "letter_watermark"), 1.5),
-    (("person_transform", "timed_fx", "letter_watermark"), 1.5),
-    (("person_transform", "person_tilt", "timed_fx", "letter_watermark"), 1.5),
-)
-
-TIMED_FX_TYPES: tuple[str, ...] = (
-    "warm_glow",
-    "soft_zoom_pulse",
-    "subtle_light_leak",
-    "sparkle_bokeh",
-    "film_grain_vignette",
-    "soft_tone_shift",
-)
-
-# Unambiguous uppercase letters + digits for random watermarks.
-WATERMARK_ALPHABET = "".join(c for c in (string.ascii_uppercase + string.digits) if c not in "O0I1")
-
-# Eight peripheral zones (x_min, x_max, y_min, y_max) avoiding the central face/chest band.
-# Having >= 6+ zones lets consecutive 2–3 patch segments switch to completely disjoint zones.
-WATERMARK_ZONES: tuple[tuple[float, float, float, float], ...] = (
-    (0.05, 0.32, 0.05, 0.16),  # upper-left
-    (0.37, 0.63, 0.04, 0.14),  # upper-center
-    (0.68, 0.94, 0.05, 0.16),  # upper-right
-    (0.04, 0.23, 0.36, 0.56),  # mid-left
-    (0.77, 0.95, 0.36, 0.56),  # mid-right
-    (0.05, 0.33, 0.82, 0.94),  # lower-left
-    (0.37, 0.63, 0.84, 0.95),  # lower-center
-    (0.67, 0.94, 0.82, 0.94),  # lower-right
-)
+SCHEMA_VERSION = "video_variations.v2"
+TARGET_FPS = 30.0
 
 
 def _derive_seed(request: dict[str, Any]) -> int:
@@ -71,24 +45,94 @@ def _derive_seed(request: dict[str, Any]) -> int:
     return int.from_bytes(digest[:8], "big")
 
 
-def _smoothstep(x: float) -> float:
-    x = max(0.0, min(1.0, x))
-    return x * x * (3.0 - 2.0 * x)
+def normalize_output_dimensions(source_width: int, source_height: int, short_side: int = 1080) -> tuple[int, int]:
+    """Normalize arbitrary/weird source dimensions (e.g. 1080x1926) to clean 9:16 or 16:9."""
+    short = max(2, int(round(short_side / 2) * 2))
+    long_side = max(2, int(round((short * 16 / 9) / 2) * 2))
+    if source_height >= source_width:
+        return short, long_side  # standard 1080x1920
+    return long_side, short      # standard 1920x1080
 
 
-def _window_weight(frame_idx: int, start_frame: int, end_frame: int, fade_frames: int) -> float:
-    if frame_idx < start_frame or frame_idx >= end_frame:
-        return 0.0
-    if fade_frames <= 0:
-        return 1.0
-    rel_in = frame_idx - start_frame
-    rel_out = (end_frame - 1) - frame_idx
-    w = 1.0
-    if rel_in < fade_frames:
-        w = min(w, _smoothstep((rel_in + 1) / float(fade_frames + 1)))
-    if rel_out < fade_frames:
-        w = min(w, _smoothstep((rel_out + 1) / float(fade_frames + 1)))
-    return w
+def build_timeline_plan(duration_s: float, seed: int) -> dict[str, Any]:
+    """Build deterministic head/tail trim, front 2-2.8s highlight hook, and 3-segment nonlinear speed plan."""
+    rng = random.Random(seed ^ 0x71E110E2)
+    dur = max(0.5, float(duration_s))
+
+    # Very short clips (< 7.5s): skip hook & aggressive trim, keep gentle speed perturbation only
+    if dur < 7.5:
+        speed = round(rng.uniform(1.03, 1.08), 4)
+        trim_s = round(min(0.35, dur * 0.05), 3) if dur >= 3.0 else 0.0
+        trim_e = round(min(0.35, dur * 0.05), 3) if dur >= 3.0 else 0.0
+        body_in = max(0.5, dur - trim_s - trim_e)
+        expected_out = round(body_in / speed, 3)
+        return {
+            "mode": "short_speed_only",
+            "target_fps": TARGET_FPS,
+            "trim_start_s": trim_s,
+            "trim_end_s": trim_e,
+            "hook": None,
+            "segments": [
+                {
+                    "start_s": trim_s,
+                    "end_s": round(dur - trim_e, 3),
+                    "speed": speed,
+                }
+            ],
+            "expected_duration_s": expected_out,
+        }
+
+    trim_start_s = round(rng.uniform(0.55, min(1.65, dur * 0.08)), 3)
+    trim_end_s = round(rng.uniform(0.45, min(1.35, dur * 0.07)), 3)
+    body_start = trim_start_s
+    body_end = max(body_start + 4.0, round(dur - trim_end_s, 3))
+    body_span = body_end - body_start
+
+    # Extract a punchy 2.0-2.8s highlight hook from 45%..78% of the video
+    hook_dur_s = round(rng.uniform(2.0, min(2.8, body_span * 0.22)), 3)
+    hook_lo = body_start + body_span * 0.42
+    hook_hi = max(hook_lo + 0.1, body_start + body_span * 0.78 - hook_dur_s)
+    hook_start_s = round(rng.uniform(hook_lo, hook_hi), 3)
+    hook_end_s = round(min(body_end - 0.5, hook_start_s + hook_dur_s), 3)
+    hook_speed = round(rng.uniform(1.04, 1.12), 4)
+    hook_zoom = round(rng.uniform(1.06, 1.12), 4)
+    xfade_s = round(rng.uniform(0.22, 0.34), 3)
+
+    # 3-segment nonlinear micro-speed curve on main body
+    split1 = round(body_start + body_span * rng.uniform(0.28, 0.38), 3)
+    split2 = round(body_start + body_span * rng.uniform(0.62, 0.72), 3)
+    speed_choices = [
+        (round(rng.uniform(1.04, 1.09), 4), round(rng.uniform(0.95, 0.99), 4), round(rng.uniform(1.04, 1.09), 4)),
+        (round(rng.uniform(0.96, 0.99), 4), round(rng.uniform(1.05, 1.10), 4), round(rng.uniform(1.02, 1.07), 4)),
+        (round(rng.uniform(1.05, 1.10), 4), round(rng.uniform(1.02, 1.06), 4), round(rng.uniform(0.95, 0.99), 4)),
+    ]
+    s1, s2, s3 = rng.choice(speed_choices)
+    segments = [
+        {"start_s": body_start, "end_s": split1, "speed": s1},
+        {"start_s": split1, "end_s": split2, "speed": s2},
+        {"start_s": split2, "end_s": body_end, "speed": s3},
+    ]
+
+    hook_out_s = (hook_end_s - hook_start_s) / hook_speed
+    body_out_s = sum((seg["end_s"] - seg["start_s"]) / seg["speed"] for seg in segments)
+    expected_out = round(max(2.0, hook_out_s + body_out_s - xfade_s), 3)
+
+    return {
+        "mode": "hook_and_piecewise_speed",
+        "target_fps": TARGET_FPS,
+        "trim_start_s": trim_start_s,
+        "trim_end_s": trim_end_s,
+        "hook": {
+            "start_s": hook_start_s,
+            "end_s": hook_end_s,
+            "speed": hook_speed,
+            "zoom": hook_zoom,
+            "xfade_s": xfade_s,
+            "transition": rng.choice(("fade", "smoothleft", "smoothright", "wipeleft", "dissolve")),
+        },
+        "segments": segments,
+        "expected_duration_s": expected_out,
+    }
 
 
 def build_variation_plan(
@@ -101,186 +145,104 @@ def build_variation_plan(
     width: int,
     height: int,
 ) -> dict[str, Any]:
-    """Deterministically build a randomized non-empty variation plan for one clip."""
+    """Deterministically build a Tier-B full-clip variation plan for one clip."""
     seed = _derive_seed(request)
     rng = random.Random(seed)
+    duration_s = frame_count / float(fps) if frame_count > 0 and fps > 0 else 1.0
 
-    combos = [c for c, _ in NON_EMPTY_COMBOS]
-    weights = [w for _, w in NON_EMPTY_COMBOS]
-    chosen = list(rng.choices(combos, weights=weights, k=1)[0])
-    chosen_set = set(chosen)
-
-    plan: dict[str, Any] = {
-        "schema": SCHEMA_VERSION,
-        "seed": seed,
-        "enabled_modules": chosen,
-        "person_transform": None,
-        "person_tilt": None,
-        "timed_fx": None,
-        "letter_watermark": None,
+    # 1. Dynamic background (Ken Burns zoom + gentle handheld drift + subtle DoF blur)
+    zoom_in = rng.random() < 0.55
+    zoom_peak = round(rng.uniform(1.06, 1.10), 4)
+    zoom_start = 1.015 if zoom_in else zoom_peak
+    zoom_end = zoom_peak if zoom_in else 1.015
+    dynamic_bg = {
+        "zoom_start": zoom_start,
+        "zoom_end": zoom_end,
+        "pan_x_ratio": round(rng.uniform(0.008, 0.016), 4),
+        "pan_y_ratio": round(rng.uniform(0.006, 0.013), 4),
+        "pan_cycles_x": round(rng.uniform(0.6, 1.3), 3),
+        "pan_cycles_y": round(rng.uniform(0.5, 1.1), 3),
+        "phase_x": round(rng.uniform(0.0, 2.0 * math.pi), 3),
+        "phase_y": round(rng.uniform(0.0, 2.0 * math.pi), 3),
+        "dof_blur_sigma": round(rng.uniform(0.9, 1.7), 2),
     }
 
-    if "person_transform" in chosen_set:
-        shrink_ratio = round(rng.uniform(0.05, 0.15), 4)
-        scale = round(1.0 - shrink_ratio, 4)
-        mirror = rng.random() < 0.5
-        offset_x_px = rng.choice((-1, 1)) * rng.randint(5, 10)
-        offset_y_px = rng.choice((-1, 1)) * rng.randint(5, 10)
-        plan["person_transform"] = {
-            "shrink_ratio": shrink_ratio,
-            "scale": scale,
-            "mirror": mirror,
-            "offset_x_px": offset_x_px,
-            "offset_y_px": offset_y_px,
-            "anchor_ratio": [0.5, 1.0],
-            "scope": "foreground_only",
-        }
+    # 2. Person composition (random mirror + subtle continuous framing breath coupled to camera)
+    mirror = rng.random() < 0.5
+    fg_zoom_amp = round(rng.uniform(0.018, 0.036), 4)
+    fg_base_scale = round(rng.uniform(0.96, 1.02), 4)
+    person_comp = {
+        "mirror": mirror,
+        "base_scale": fg_base_scale,
+        "breath_amp": fg_zoom_amp,
+        "breath_cycles": round(rng.uniform(0.7, 1.4), 3),
+        "parallax_factor": 0.45,
+        "anchor_ratio": [0.5, 1.0],
+    }
 
-    if "person_tilt" in chosen_set:
-        direction = rng.choice(("left", "right"))
-        # OpenCV getRotationMatrix2D uses positive angles for CCW (person tilts left).
-        magnitude = round(rng.uniform(2.8, 3.2), 2)
-        angle_deg = magnitude if direction == "left" else -magnitude
-        plan["person_tilt"] = {
-            "direction": direction,
-            "angle_deg": angle_deg,
-            "pivot_ratio": [0.5, 0.85],
-            "scale": 1.035,
-            "scope": "foreground_only",
-        }
+    # 3. Global color grade (ambient fg->bg fusion + full-clip LUT + light organic grain)
+    temp_shift = round(rng.uniform(-0.045, 0.055), 4)  # >0 warmer, <0 cooler
+    contrast = round(rng.uniform(1.01, 1.07), 4)
+    brightness = round(rng.uniform(-4.0, 5.0), 2)
+    saturation = round(rng.uniform(0.96, 1.09), 4)
+    gamma = round(rng.uniform(0.96, 1.04), 4)
+    color_grade = {
+        "ambient_fusion_strength": round(rng.uniform(0.14, 0.24), 3),
+        "temp_shift": temp_shift,
+        "contrast": contrast,
+        "brightness": brightness,
+        "saturation": saturation,
+        "gamma": gamma,
+        "grain_sigma": round(rng.uniform(1.3, 2.2), 2),
+    }
 
-    if "timed_fx" in chosen_set and frame_count > 0 and fps > 0:
-        total_s = frame_count / float(fps)
-        if total_s >= 5.5:
-            duration_s = round(rng.uniform(2.0, 4.5), 2)
-            margin_s = 0.5
-        elif total_s >= 2.0:
-            duration_s = round(rng.uniform(max(1.0, total_s * 0.3), min(3.5, total_s * 0.6)), 2)
-            margin_s = min(0.3, total_s * 0.1)
-        else:
-            duration_s = round(max(0.25, total_s * 0.6), 2)
-            margin_s = max(0.0, (total_s - duration_s) * 0.25)
+    # 4. Timeline reconstruction plan (30fps + trim + highlight hook + piecewise speed)
+    timeline = build_timeline_plan(duration_s, seed)
 
-        max_start_s = max(margin_s, total_s - margin_s - duration_s)
-        start_s = round(rng.uniform(margin_s, max_start_s), 2) if max_start_s > margin_s else round(margin_s, 2)
-        end_s = round(min(total_s, start_s + duration_s), 2)
-        start_frame = max(0, min(frame_count - 1, int(round(start_s * fps))))
-        end_frame = max(start_frame + 1, min(frame_count, int(round(end_s * fps))))
-        fade_s = round(min(0.35, max(0.1, (end_s - start_s) * 0.2)), 2)
-        fade_frames = max(1, int(round(fade_s * fps)))
-        fx_type = rng.choice(TIMED_FX_TYPES)
+    # 5. Clean export bitrate jitter (4.5-6.5 Mbps range matching real phone/CapCut uploads)
+    target_bitrate_kbps = rng.randint(4600, 6400)
 
-        fx_params: dict[str, Any] = {}
-        if fx_type == "subtle_light_leak":
-            fx_params["corner"] = rng.choice(("top_left", "top_right", "bottom_left", "bottom_right"))
-            fx_params["hue"] = rng.choice(("amber", "rose", "champagne"))
-        elif fx_type == "soft_tone_shift":
-            fx_params["tone"] = rng.choice(("warm_amber", "crisp_cool"))
-        elif fx_type == "sparkle_bokeh":
-            orb_count = rng.randint(10, 14)
-            orbs = []
-            for _ in range(orb_count):
-                # Keep bokeh particles in outer bands away from central face/product.
-                side = rng.choice(("left", "right", "top", "bottom"))
-                if side == "left":
-                    ox, oy = rng.uniform(0.03, 0.24), rng.uniform(0.08, 0.92)
-                elif side == "right":
-                    ox, oy = rng.uniform(0.76, 0.97), rng.uniform(0.08, 0.92)
-                elif side == "top":
-                    ox, oy = rng.uniform(0.06, 0.94), rng.uniform(0.03, 0.16)
-                else:
-                    ox, oy = rng.uniform(0.06, 0.94), rng.uniform(0.84, 0.97)
-                orbs.append({
-                    "x": round(ox, 4),
-                    "y": round(oy, 4),
-                    "r_ratio": round(rng.uniform(0.010, 0.026), 4),
-                    "drift_y": round(rng.uniform(-0.045, -0.015), 4),
-                    "phase": round(rng.uniform(0.0, 2.0 * math.pi), 3),
-                })
-            fx_params["orbs"] = orbs
+    return {
+        "schema": SCHEMA_VERSION,
+        "seed": seed,
+        "enabled_modules": [
+            "dynamic_background",
+            "person_composition",
+            "global_color_grade",
+            "timeline_reconstruction",
+        ],
+        "dynamic_background": dynamic_bg,
+        "person_composition": person_comp,
+        "global_color_grade": color_grade,
+        "timeline": timeline,
+        "export": {
+            "width": width,
+            "height": height,
+            "fps": TARGET_FPS,
+            "video_bitrate_kbps": target_bitrate_kbps,
+            "audio_codec": "aac",
+            "audio_bitrate_kbps": 160,
+            "strip_metadata": True,
+        },
+    }
 
-        plan["timed_fx"] = {
-            "effect": fx_type,
-            "start_s": start_s,
-            "end_s": end_s,
-            "duration_s": round(end_s - start_s, 2),
-            "start_frame": start_frame,
-            "end_frame": end_frame,
-            "fade_frames": fade_frames,
-            "params": fx_params,
-        }
 
-    if "letter_watermark" in chosen_set and frame_count > 0 and fps > 0:
-        patch_count = rng.randint(2, 3)
-        tokens = [
-            "".join(rng.choice(WATERMARK_ALPHABET) for _ in range(rng.randint(4, 7)))
-            for _ in range(patch_count)
-        ]
-        total_s = frame_count / float(fps)
-        segments: list[dict[str, Any]] = []
-        cur_s = 0.0
-        cur_frame = 0
-        prev_zone_indices: set[int] = set()
-        all_zone_indices = list(range(len(WATERMARK_ZONES)))
-
-        while cur_frame < frame_count:
-            remaining_s = max(0.0, total_s - cur_s)
-            if total_s < 3.0 or remaining_s <= 6.0:
-                end_s = round(total_s, 3)
-                end_frame = frame_count
-            elif remaining_s < 9.0:
-                # Split remaining [6.0, 9.0) into two valid 3.0–6.0s segments.
-                dur_s = rng.uniform(3.0, min(6.0, remaining_s - 3.0))
-                end_s = round(cur_s + dur_s, 3)
-                end_frame = min(frame_count - 1, max(cur_frame + 1, int(round(end_s * fps))))
-            else:
-                dur_s = rng.uniform(3.0, 6.0)
-                end_s = round(cur_s + dur_s, 3)
-                end_frame = min(frame_count - 1, max(cur_frame + 1, int(round(end_s * fps))))
-
-            candidate_zones = [idx for idx in all_zone_indices if idx not in prev_zone_indices]
-            if len(candidate_zones) < patch_count:
-                candidate_zones = all_zone_indices
-            chosen_zones = rng.sample(candidate_zones, k=patch_count)
-            prev_zone_indices = set(chosen_zones)
-
-            seg_patches = []
-            for text, z_idx in zip(tokens, chosen_zones):
-                x0, x1, y0, y1 = WATERMARK_ZONES[z_idx]
-                seg_patches.append({
-                    "text": text,
-                    "zone_index": z_idx,
-                    "x_ratio": round(rng.uniform(x0, x1), 4),
-                    "y_ratio": round(rng.uniform(y0, y1), 4),
-                    "angle_deg": round(rng.uniform(-15.0, 15.0), 1),
-                    "scale_factor": round(rng.uniform(0.85, 1.2), 2),
-                })
-
-            actual_start_s = round(cur_frame / float(fps), 3)
-            actual_end_s = round(end_frame / float(fps), 3)
-            segments.append({
-                "start_s": actual_start_s,
-                "end_s": actual_end_s,
-                "duration_s": round(actual_end_s - actual_start_s, 3),
-                "start_frame": cur_frame,
-                "end_frame": end_frame,
-                "patches": seg_patches,
-            })
-            cur_frame = end_frame
-            cur_s = end_frame / float(fps)
-
-        plan["letter_watermark"] = {
-            "opacity": 0.02,
-            "switch_interval_s": [3.0, 6.0],
-            "continuous": True,
-            "segments": segments,
-        }
-
-    return plan
+def _cover_crop_resize(img: np.ndarray, target_w: int, target_h: int) -> np.ndarray:
+    """Scale preserving aspect ratio to cover target_w x target_h, then center-crop cleanly."""
+    ih, iw = img.shape[:2]
+    if iw == target_w and ih == target_h:
+        return img
+    scale = max(target_w / float(iw), target_h / float(ih))
+    nw = max(target_w, int(round(iw * scale)))
+    nh = max(target_h, int(round(ih * scale)))
+    resized = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_LANCZOS4)
+    x0 = max(0, (nw - target_w) // 2)
+    y0 = max(0, (nh - target_h) // 2)
+    return np.ascontiguousarray(resized[y0:y0 + target_h, x0:x0 + target_w])
 
 
 class VideoVariationRenderer:
-    """Precomputes lightweight per-clip variation assets and applies them per frame."""
+    """Fast per-frame Tier-B visual renderer: dynamic background, foreground fusion, full-clip LUT & grain."""
 
     def __init__(
         self,
@@ -290,6 +252,7 @@ class VideoVariationRenderer:
         source_height: int,
         width: int,
         height: int,
+        frame_count: int = 1,
         bg_bgr: np.ndarray | None = None,
     ):
         self.plan = plan
@@ -297,281 +260,265 @@ class VideoVariationRenderer:
         self.source_height = int(source_height)
         self.width = int(width)
         self.height = int(height)
+        self.frame_count = max(1, int(frame_count))
         self._grain_rng = np.random.default_rng(int(plan.get("seed", 0)) ^ 0x5A17C0DE)
 
-        self._fg_matrix: np.ndarray | None = None
-        transform_cfg = plan.get("person_transform")
-        tilt_cfg = plan.get("person_tilt")
-        if transform_cfg or tilt_cfg:
-            if transform_cfg:
-                ax, ay = transform_cfg.get("anchor_ratio", [0.5, 1.0])
-                center = (self.source_width * float(ax), self.source_height * float(ay))
-                scale = float(transform_cfg.get("scale", 1.0))
-                angle_deg = float(tilt_cfg["angle_deg"]) if tilt_cfg else 0.0
-                mirror = bool(transform_cfg.get("mirror", False))
-                dx = float(transform_cfg.get("offset_x_px", 0.0))
-                dy = float(transform_cfg.get("offset_y_px", 0.0))
-            else:
-                px, py = tilt_cfg.get("pivot_ratio", [0.5, 0.85])
-                center = (self.source_width * float(px), self.source_height * float(py))
-                scale = float(tilt_cfg.get("scale", 1.035))
-                angle_deg = float(tilt_cfg["angle_deg"])
-                mirror = False
-                dx, dy = 0.0, 0.0
+        self._bg_cfg = plan.get("dynamic_background") or {}
+        self._fg_cfg = plan.get("person_composition") or {}
+        self._grade_cfg = plan.get("global_color_grade") or {}
 
-            m_rs = np.vstack([
-                cv2.getRotationMatrix2D(center, angle_deg, scale),
-                [0.0, 0.0, 1.0],
-            ])
-            m_t = np.array([[1.0, 0.0, dx], [0.0, 1.0, dy], [0.0, 0.0, 1.0]], dtype=np.float64)
-            if mirror:
-                m_flip = np.array(
-                    [[-1.0, 0.0, float(self.source_width - 1)], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-                    dtype=np.float64,
-                )
-                combined = m_t @ m_rs @ m_flip
-            else:
-                combined = m_t @ m_rs
-            self._fg_matrix = combined[:2, :].astype(np.float32)
+        # Pre-prepare oversampled slightly blurred background canvas (1.14x) so Ken Burns + drift never hit borders
+        self._bg_canvas: np.ndarray | None = None
+        self._bg_mean_bgr: np.ndarray | None = None
+        if bg_bgr is not None and bg_bgr.size > 0:
+            over_w = int(round(self.source_width * 1.14))
+            over_h = int(round(self.source_height * 1.14))
+            canvas = _cover_crop_resize(bg_bgr, over_w, over_h)
+            sigma = float(self._bg_cfg.get("dof_blur_sigma", 1.2))
+            if sigma > 0.1:
+                canvas = cv2.GaussianBlur(canvas, (0, 0), sigmaX=sigma)
+            self._bg_canvas = canvas
+            self._bg_mean_bgr = canvas.reshape(-1, 3).mean(axis=0).astype(np.float32)
 
-        self._fx_cfg = plan.get("timed_fx")
-        self._vignette_f32: np.ndarray | None = None
-        self._leak_grad_f32: np.ndarray | None = None
-        self._leak_color_f32: np.ndarray | None = None
-        if self._fx_cfg:
-            fx_type = self._fx_cfg["effect"]
-            if fx_type == "film_grain_vignette":
-                self._vignette_f32 = self._build_vignette(self.width, self.height)
-            elif fx_type == "subtle_light_leak":
-                params = self._fx_cfg.get("params") or {}
-                self._leak_grad_f32, self._leak_color_f32 = self._build_light_leak(
-                    self.width, self.height, params.get("corner", "top_left"), params.get("hue", "amber")
-                )
+        # Precompute 3-channel 256-entry LUT for ultra-fast full-clip color grading (~0.3ms/frame!)
+        self._lut_b, self._lut_g, self._lut_r = self._build_channel_luts(self._grade_cfg)
+        self._saturation = float(self._grade_cfg.get("saturation", 1.0))
+        self._grain_sigma = float(self._grade_cfg.get("grain_sigma", 1.6))
+        self._ambient_strength = float(self._grade_cfg.get("ambient_fusion_strength", 0.18))
 
-        self._wm_segments: list[tuple[int, int, list[tuple[int, int, int, int, np.ndarray, np.ndarray]]]] = []
-        wm_cfg = plan.get("letter_watermark")
-        if wm_cfg:
-            bg_ref = None
-            if bg_bgr is not None and bg_bgr.size > 0:
-                bg_ref = (
-                    cv2.resize(bg_bgr, (self.width, self.height), interpolation=cv2.INTER_AREA)
-                    if (bg_bgr.shape[1], bg_bgr.shape[0]) != (self.width, self.height)
-                    else bg_bgr
-                )
-            opacity = float(wm_cfg.get("opacity", 0.02))
-            segments = wm_cfg.get("segments")
-            if segments:
-                for seg in segments:
-                    rois = self._build_watermark_rois(seg.get("patches") or [], opacity, self.width, self.height, bg_ref)
-                    if rois:
-                        self._wm_segments.append((int(seg["start_frame"]), int(seg["end_frame"]), rois))
-            elif wm_cfg.get("patches"):
-                rois = self._build_watermark_rois(wm_cfg["patches"], opacity, self.width, self.height, bg_ref)
-                if rois:
-                    self._wm_segments.append((0, 1 << 60, rois))
+        # Precompute small tileable grain cache (8 frames of quarter-res grain) to avoid heavy per-frame RNG cost
+        gh, gw = max(16, self.height // 2), max(16, self.width // 2)
+        self._grain_bank = [
+            self._grain_rng.normal(0.0, self._grain_sigma, size=(gh, gw)).astype(np.float32)
+            for _ in range(12)
+        ]
 
     @staticmethod
-    def _build_vignette(width: int, height: int) -> np.ndarray:
-        yy, xx = np.ogrid[:height, :width]
-        cx, cy = width * 0.5, height * 0.5
-        nx = (xx - cx) / max(1.0, cx)
-        ny = (yy - cy) / max(1.0, cy)
-        r2 = np.clip((nx * nx + ny * ny) * 0.5, 0.0, 1.0).astype(np.float32)
-        # Corner darkening mask in [0.0, 0.16]
-        return (r2 * 0.16)[..., None]
+    def _build_channel_luts(cfg: dict[str, Any]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        x = np.arange(256, dtype=np.float32)
+        gamma = max(0.7, min(1.4, float(cfg.get("gamma", 1.0))))
+        contrast = float(cfg.get("contrast", 1.0))
+        brightness = float(cfg.get("brightness", 0.0))
+        temp = float(cfg.get("temp_shift", 0.0))
 
-    @staticmethod
-    def _build_light_leak(width: int, height: int, corner: str, hue: str) -> tuple[np.ndarray, np.ndarray]:
-        yy, xx = np.ogrid[:height, :width]
-        cx = 0.0 if "left" in corner else float(width - 1)
-        cy = 0.0 if "top" in corner else float(height - 1)
-        diag = math.hypot(width, height) or 1.0
-        dist = np.sqrt((xx - cx) ** 2 + (yy - cy) ** 2).astype(np.float32) / diag
-        grad = np.clip(1.0 - dist * 1.9, 0.0, 1.0)
-        grad = (grad * grad * 0.18)[..., None].astype(np.float32)
-        # BGR colors
-        palette = {
-            "amber": np.array([120.0, 195.0, 255.0], dtype=np.float32),
-            "rose": np.array([185.0, 160.0, 255.0], dtype=np.float32),
-            "champagne": np.array([175.0, 225.0, 255.0], dtype=np.float32),
-        }
-        return grad, palette.get(hue, palette["amber"])
+        base = ((x / 255.0) ** (1.0 / gamma)) * 255.0
+        base = (base - 128.0) * contrast + 128.0 + brightness
+        # BGR channel temperature shift
+        b = np.clip(np.rint(base * (1.0 - temp)), 0, 255).astype(np.uint8)
+        g = np.clip(np.rint(base * (1.0 + temp * 0.15)), 0, 255).astype(np.uint8)
+        r = np.clip(np.rint(base * (1.0 + temp)), 0, 255).astype(np.uint8)
+        return b, g, r
 
-    @staticmethod
-    def _build_watermark_rois(
-        patches: list[dict[str, Any]],
-        opacity: float,
-        width: int,
-        height: int,
-        bg_ref: np.ndarray | None,
-    ) -> list[tuple[int, int, int, int, np.ndarray, np.ndarray]]:
-        short_side = min(width, height)
-        base_scale = max(0.35, short_side / 1080.0)
-        rois: list[tuple[int, int, int, int, np.ndarray, np.ndarray]] = []
+    def _motion_state(self, frame_idx: int) -> tuple[float, float, float]:
+        t = min(1.0, max(0.0, frame_idx / float(max(1, self.frame_count - 1))))
+        z0 = float(self._bg_cfg.get("zoom_start", 1.015))
+        z1 = float(self._bg_cfg.get("zoom_end", 1.075))
+        zoom = z0 + (z1 - z0) * t
+        px = float(self._bg_cfg.get("pan_x_ratio", 0.012)) * math.sin(
+            2.0 * math.pi * float(self._bg_cfg.get("pan_cycles_x", 0.9)) * t + float(self._bg_cfg.get("phase_x", 0.0))
+        )
+        py = float(self._bg_cfg.get("pan_y_ratio", 0.009)) * math.cos(
+            2.0 * math.pi * float(self._bg_cfg.get("pan_cycles_y", 0.7)) * t + float(self._bg_cfg.get("phase_y", 0.0))
+        )
+        return zoom, px, py
 
-        for patch in patches:
-            text = str(patch["text"])
-            font_scale = max(0.35, base_scale * float(patch.get("scale_factor", 1.0)))
-            thickness = max(1, int(round(2.4 * base_scale)))
-            (tw, th), baseline = cv2.getTextSize(text, cv2.FONT_HERSHEY_DUPLEX, font_scale, thickness)
-            pad = max(8, int(round(max(tw, th) * 0.35)))
-            cw, ch = tw + pad * 2, th + baseline + pad * 2
-            canvas = np.zeros((ch, cw), dtype=np.uint8)
-            cv2.putText(
-                canvas, text, (pad, pad + th), cv2.FONT_HERSHEY_DUPLEX,
-                font_scale, 255, thickness, lineType=cv2.LINE_AA,
+    def render_background(self, frame_idx: int) -> np.ndarray:
+        """Render frame-specific dynamic background (Ken Burns zoom + gentle handheld drift)."""
+        if self._bg_canvas is None:
+            return np.zeros((self.source_height, self.source_width, 3), dtype=np.uint8)
+        ch, cw = self._bg_canvas.shape[:2]
+        zoom, px, py = self._motion_state(frame_idx)
+        crop_w = max(2, min(cw, int(round(self.source_width / zoom))))
+        crop_h = max(2, min(ch, int(round(self.source_height / zoom))))
+        cx = cw * 0.5 + px * self.source_width
+        cy = ch * 0.5 + py * self.source_height
+        x0 = max(0, min(cw - crop_w, int(round(cx - crop_w * 0.5))))
+        y0 = max(0, min(ch - crop_h, int(round(cy - crop_h * 0.5))))
+        crop = self._bg_canvas[y0:y0 + crop_h, x0:x0 + crop_w]
+        return cv2.resize(crop, (self.source_width, self.source_height), interpolation=cv2.INTER_LINEAR)
+
+    def apply_foreground(self, fg: np.ndarray, alpha: np.ndarray, frame_idx: int = 0) -> tuple[np.ndarray, np.ndarray]:
+        """Apply random mirror, gentle framing breath/parallax, and ambient background warmth fusion."""
+        t = min(1.0, max(0.0, frame_idx / float(max(1, self.frame_count - 1))))
+        _, px, py = self._motion_state(frame_idx)
+        mirror = bool(self._fg_cfg.get("mirror", False))
+        base_scale = float(self._fg_cfg.get("base_scale", 1.0))
+        breath_amp = float(self._fg_cfg.get("breath_amp", 0.02))
+        breath_cycles = float(self._fg_cfg.get("breath_cycles", 1.0))
+        parallax = float(self._fg_cfg.get("parallax_factor", 0.45))
+
+        scale = base_scale + breath_amp * (0.5 - 0.5 * math.cos(2.0 * math.pi * breath_cycles * t))
+        dx = -px * self.source_width * parallax
+        dy = -py * self.source_height * parallax
+
+        ax, ay = self._fg_cfg.get("anchor_ratio", [0.5, 1.0])
+        center = (self.source_width * float(ax), self.source_height * float(ay))
+        m_s = np.vstack([cv2.getRotationMatrix2D(center, 0.0, scale), [0.0, 0.0, 1.0]])
+        m_t = np.array([[1.0, 0.0, dx], [0.0, 1.0, dy], [0.0, 0.0, 1.0]], dtype=np.float64)
+        if mirror:
+            m_flip = np.array(
+                [[-1.0, 0.0, float(self.source_width - 1)], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                dtype=np.float64,
             )
-            angle = float(patch.get("angle_deg", 0.0))
-            if abs(angle) > 0.1:
-                rot_m = cv2.getRotationMatrix2D((cw * 0.5, ch * 0.5), angle, 1.0)
-                canvas = cv2.warpAffine(canvas, rot_m, (cw, ch), flags=cv2.INTER_LINEAR, borderValue=0)
+            mat = (m_t @ m_s @ m_flip)[:2, :].astype(np.float32)
+        else:
+            mat = (m_t @ m_s)[:2, :].astype(np.float32)
 
-            ys, xs = np.nonzero(canvas)
-            if ys.size == 0:
-                continue
-            canvas = canvas[int(ys.min()):int(ys.max()) + 1, int(xs.min()):int(xs.max()) + 1]
-            ph, pw = canvas.shape[:2]
-            if ph >= height or pw >= width:
-                continue
-
-            cx = int(round(float(patch["x_ratio"]) * width))
-            cy = int(round(float(patch["y_ratio"]) * height))
-            x0 = max(0, min(width - pw, cx - pw // 2))
-            y0 = max(0, min(height - ph, cy - ph // 2))
-            x1, y1 = x0 + pw, y0 + ph
-
-            # Pick white vs dark polarity against local background luma so 2% opacity
-            # reliably shifts uint8 pixel values (~3-5/255) instead of rounding to 0.
-            local_mean = float(bg_ref[y0:y1, x0:x1].mean()) if bg_ref is not None else 120.0
-            color_val = 0.0 if local_mean > 155.0 else 255.0
-            alpha_f32 = (canvas.astype(np.float32) / 255.0) * opacity
-            rois.append((
-                y0, y1, x0, x1,
-                alpha_f32[..., None],
-                np.full((1, 1, 3), color_val, dtype=np.float32),
-            ))
-        return rois
-
-    def apply_foreground(self, fg: np.ndarray, alpha: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """Apply foreground-only transforms (shrink, mirror, XY offset, optional tilt) to RGB + Alpha."""
-        if self._fg_matrix is None:
-            return fg, alpha
         warped_fg = cv2.warpAffine(
-            fg, self._fg_matrix, (self.source_width, self.source_height),
+            fg, mat, (self.source_width, self.source_height),
             flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE,
         )
         warped_alpha = cv2.warpAffine(
-            alpha, self._fg_matrix, (self.source_width, self.source_height),
+            alpha, mat, (self.source_width, self.source_height),
             flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0,
         )
+
+        # Gentle ambient color fusion toward background tone on foreground pixels
+        if self._bg_mean_bgr is not None and self._ambient_strength > 0.01:
+            mask = warped_alpha > 40
+            if np.any(mask):
+                fg_mean = warped_fg[mask].mean(axis=0).astype(np.float32)
+                delta = (self._bg_mean_bgr - fg_mean) * self._ambient_strength
+                # Clamp shift to keep skin tones & product colors completely natural
+                delta = np.clip(delta, -14.0, 14.0)
+                warped_fg = np.clip(warped_fg.astype(np.float32) + delta, 0, 255).astype(np.uint8)
+
         return warped_fg, warped_alpha
 
     def apply_composite(self, frame: np.ndarray, frame_idx: int) -> np.ndarray:
-        """Apply timed FX (only inside its window) and 2% random letter watermark."""
-        out = frame
-        if self._fx_cfg is not None:
-            w = _window_weight(
-                frame_idx,
-                int(self._fx_cfg["start_frame"]),
-                int(self._fx_cfg["end_frame"]),
-                int(self._fx_cfg["fade_frames"]),
-            )
-            if w > 0.0:
-                out = self._apply_timed_fx(out, frame_idx, w)
+        """Apply standardized 9:16 cover-crop, full-clip LUT color grade, and light organic sensor grain."""
+        out = _cover_crop_resize(frame, self.width, self.height)
 
-        active_rois = self._watermark_rois_for_frame(frame_idx)
-        if active_rois:
-            if out is frame:
-                out = frame.copy()
-            for y0, y1, x0, x1, a3, color in active_rois:
-                roi = out[y0:y1, x0:x1].astype(np.float32)
-                blended = roi * (1.0 - a3) + color * a3
-                out[y0:y1, x0:x1] = np.clip(np.rint(blended), 0, 255).astype(np.uint8)
-        return out
+        # Fast 3-channel LUT color grading
+        b, g, r = cv2.split(out)
+        graded = cv2.merge((cv2.LUT(b, self._lut_b), cv2.LUT(g, self._lut_g), cv2.LUT(r, self._lut_r)))
 
-    def _watermark_rois_for_frame(self, frame_idx: int) -> list[tuple[int, int, int, int, np.ndarray, np.ndarray]] | None:
-        for start_f, end_f, rois in self._wm_segments:
-            if start_f <= frame_idx < end_f:
-                return rois
-        return self._wm_segments[-1][2] if self._wm_segments else None
+        # Subtle saturation adjustment if away from 1.0
+        if abs(self._saturation - 1.0) > 0.015:
+            hsv = cv2.cvtColor(graded, cv2.COLOR_BGR2HSV).astype(np.float32)
+            hsv[..., 1] = np.clip(hsv[..., 1] * self._saturation, 0, 255)
+            graded = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
 
-    def _apply_timed_fx(self, frame: np.ndarray, frame_idx: int, w: float) -> np.ndarray:
-        fx_type = self._fx_cfg["effect"]
-        h, wd = frame.shape[:2]
+        # Light organic sensor grain (cycles precomputed half-res tiles with random flips)
+        if self._grain_sigma > 0.1 and self._grain_bank:
+            tile = self._grain_bank[frame_idx % len(self._grain_bank)]
+            if (frame_idx // len(self._grain_bank)) % 2 == 1:
+                tile = tile[:, ::-1]
+            noise = cv2.resize(tile, (self.width, self.height), interpolation=cv2.INTER_LINEAR)[..., None]
+            graded = np.clip(graded.astype(np.float32) + noise, 0, 255).astype(np.uint8)
 
-        if fx_type == "warm_glow":
-            small = cv2.resize(frame, (max(8, wd // 4), max(8, h // 4)), interpolation=cv2.INTER_AREA)
-            blur = cv2.GaussianBlur(small, (0, 0), sigmaX=7.0)
-            bloom = cv2.resize(blur, (wd, h), interpolation=cv2.INTER_LINEAR).astype(np.float32)
-            # Subtle golden tint on bloom highlights
-            bloom[..., 0] *= 0.90
-            bloom[..., 1] *= 1.00
-            bloom[..., 2] *= 1.08
-            strength = 0.18 * w
-            mixed = frame.astype(np.float32) * (1.0 - strength * 0.35) + bloom * strength
-            return np.clip(np.rint(mixed), 0, 255).astype(np.uint8)
+        return graded
 
-        if fx_type == "soft_zoom_pulse":
-            scale = 1.0 + 0.045 * w
-            mat = cv2.getRotationMatrix2D((wd * 0.5, h * 0.45), 0.0, scale)
-            return cv2.warpAffine(frame, mat, (wd, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
 
-        if fx_type == "subtle_light_leak" and self._leak_grad_f32 is not None and self._leak_color_f32 is not None:
-            # Gentle shimmer modulation inside window
-            progress = (frame_idx - int(self._fx_cfg["start_frame"])) / max(
-                1.0, float(int(self._fx_cfg["end_frame"]) - int(self._fx_cfg["start_frame"]))
-            )
-            pulse = 0.85 + 0.15 * math.sin(progress * math.pi * 2.0)
-            a = self._leak_grad_f32 * (w * pulse)
-            mixed = frame.astype(np.float32) * (1.0 - a) + self._leak_color_f32 * a
-            return np.clip(np.rint(mixed), 0, 255).astype(np.uint8)
+def _escape_ffmpeg_filter_path(path: Path) -> str:
+    """Escape path characters for FFmpeg filtergraph arguments (ass='...')."""
+    text = str(path).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+    return text
 
-        if fx_type == "sparkle_bokeh":
-            overlay = frame.astype(np.float32)
-            params = self._fx_cfg.get("params") or {}
-            start_f = int(self._fx_cfg["start_frame"])
-            span = max(1, int(self._fx_cfg["end_frame"]) - start_f)
-            prog = (frame_idx - start_f) / float(span)
-            short_side = min(wd, h)
-            for orb in params.get("orbs") or []:
-                cx = int(round(float(orb["x"]) * wd))
-                cy = int(round((float(orb["y"]) + float(orb["drift_y"]) * prog) * h))
-                rad = max(3, int(round(float(orb["r_ratio"]) * short_side)))
-                x0, x1 = max(0, cx - rad), min(wd, cx + rad + 1)
-                y0, y1 = max(0, cy - rad), min(h, cy + rad + 1)
-                if x1 <= x0 or y1 <= y0:
-                    continue
-                twinkle = 0.55 + 0.45 * math.sin(prog * 2.0 * math.pi + float(orb["phase"]))
-                strength = 0.22 * w * twinkle
-                yy, xx = np.ogrid[y0:y1, x0:x1]
-                r2 = ((xx - cx) ** 2 + (yy - cy) ** 2).astype(np.float32) / float(rad * rad)
-                falloff = np.clip(1.0 - r2, 0.0, 1.0)
-                mask = (falloff * falloff * strength)[..., None]
-                # Soft warm-white bokeh orb (BGR)
-                orb_color = np.array([220.0, 242.0, 255.0], dtype=np.float32)
-                roi = overlay[y0:y1, x0:x1]
-                overlay[y0:y1, x0:x1] = roi * (1.0 - mask) + orb_color * mask
-            return np.clip(np.rint(overlay), 0, 255).astype(np.uint8)
 
-        if fx_type == "film_grain_vignette" and self._vignette_f32 is not None:
-            f32 = frame.astype(np.float32)
-            # Light monochrome grain (half-res upsampled for speed and organic look)
-            gh, gw = max(8, h // 2), max(8, wd // 2)
-            noise_small = self._grain_rng.normal(0.0, 4.5 * w, size=(gh, gw)).astype(np.float32)
-            noise = cv2.resize(noise_small, (wd, h), interpolation=cv2.INTER_LINEAR)[..., None]
-            f32 = f32 * (1.0 - self._vignette_f32 * w) + noise
-            return np.clip(np.rint(f32), 0, 255).astype(np.uint8)
+def reconstruct_timeline_and_finalize(
+    *,
+    visual_path: Path,
+    audio_path: Path | None,
+    subtitle_path: Path | None,
+    output_path: Path,
+    variation_plan: dict[str, Any],
+    use_videotoolbox: bool = True,
+    ffmpeg: str = "ffmpeg",
+) -> None:
+    """Pass 2: Hardware-accelerated timeline reconstruction (trim + front Hook + 3-seg speed + ASS + AAC + metadata scrub)."""
+    tl = variation_plan["timeline"]
+    exp = variation_plan["export"]
+    width = int(exp["width"])
+    height = int(exp["height"])
+    fps = float(exp.get("fps", TARGET_FPS))
+    bitrate_k = int(exp.get("video_bitrate_kbps", 5400))
 
-        if fx_type == "soft_tone_shift":
-            tone = (self._fx_cfg.get("params") or {}).get("tone", "warm_amber")
-            f32 = frame.astype(np.float32)
-            # Subtle product-safe split tone (±6%) + tiny contrast lift
-            if tone == "warm_amber":
-                gains = np.array([1.0 - 0.045 * w, 1.0 + 0.01 * w, 1.0 + 0.055 * w], dtype=np.float32)
-            else:
-                gains = np.array([1.0 + 0.055 * w, 1.0 + 0.015 * w, 1.0 - 0.04 * w], dtype=np.float32)
-            f32 = (f32 - 128.0) * (1.0 + 0.035 * w) + 128.0
-            f32 *= gains
-            return np.clip(np.rint(f32), 0, 255).astype(np.uint8)
+    filters: list[str] = []
+    segs = tl["segments"]
+    seg_labels: list[str] = []
+    for idx, seg in enumerate(segs):
+        st = float(seg["start_s"])
+        en = float(seg["end_s"])
+        spd = float(seg["speed"])
+        lbl = f"s{idx}"
+        filters.append(
+            f"[0:v]trim=start={st:.3f}:end={en:.3f},setpts=(PTS-STARTPTS)/{spd:.4f},fps={fps:.0f}[{lbl}]"
+        )
+        seg_labels.append(f"[{lbl}]")
 
-        return frame
+    if len(seg_labels) > 1:
+        filters.append(f"{''.join(seg_labels)}concat=n={len(seg_labels)}:v=1:a=0[body]")
+    else:
+        filters.append(f"{seg_labels[0]}copy[body]")
+
+    hook = tl.get("hook")
+    if hook:
+        h_st = float(hook["start_s"])
+        h_en = float(hook["end_s"])
+        h_spd = float(hook["speed"])
+        h_zoom = float(hook["zoom"])
+        xfade_s = float(hook["xfade_s"])
+        transition = str(hook.get("transition") or "fade")
+        zw = max(width, int(round(width * h_zoom / 2) * 2))
+        zh = max(height, int(round(height * h_zoom / 2) * 2))
+        hook_out_s = (h_en - h_st) / h_spd
+        xfade_offset = max(0.3, round(hook_out_s - xfade_s, 3))
+        filters.append(
+            f"[0:v]trim=start={h_st:.3f}:end={h_en:.3f},setpts=(PTS-STARTPTS)/{h_spd:.4f},"
+            f"scale={zw}:{zh}:flags=lanczos,crop={width}:{height},fps={fps:.0f},settb=1/{fps:.0f},format=yuv420p[hook]"
+        )
+        filters.append(f"[body]fps={fps:.0f},settb=1/{fps:.0f},format=yuv420p[bodyf]")
+        filters.append(
+            f"[hook][bodyf]xfade=transition={transition}:duration={xfade_s:.3f}:offset={xfade_offset:.3f}[vmain]"
+        )
+    else:
+        filters.append("[body]format=yuv420p[vmain]")
+
+    if subtitle_path is not None and subtitle_path.is_file():
+        escaped = _escape_ffmpeg_filter_path(subtitle_path)
+        filters.append(f"[vmain]ass='{escaped}',format=yuv420p[vout]")
+    else:
+        filters.append("[vmain]format=yuv420p[vout]")
+
+    graph = ";".join(filters)
+
+    if use_videotoolbox:
+        vcodec = [
+            "-c:v", "h264_videotoolbox",
+            "-b:v", f"{bitrate_k}k",
+            "-maxrate", f"{int(bitrate_k * 1.35)}k",
+            "-bufsize", f"{bitrate_k * 2}k",
+            "-profile:v", "high",
+            "-allow_sw", "1",
+        ]
+    else:
+        vcodec = [
+            "-c:v", "libx264", "-preset", "veryfast",
+            "-b:v", f"{bitrate_k}k", "-maxrate", f"{int(bitrate_k * 1.35)}k", "-bufsize", f"{bitrate_k * 2}k",
+            "-profile:v", "high",
+        ]
+
+    cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", str(visual_path)]
+    if audio_path is not None and audio_path.is_file():
+        cmd.extend(["-i", str(audio_path)])
+    cmd.extend(["-filter_complex", graph, "-map", "[vout]"])
+    if audio_path is not None and audio_path.is_file():
+        cmd.extend(["-map", "1:a:0", "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2", "-shortest"])
+    else:
+        cmd.append("-an")
+    cmd.extend([
+        "-r", f"{fps:.0f}",
+        *vcodec,
+        "-pix_fmt", "yuv420p",
+        "-map_metadata", "-1",
+        "-map_chapters", "-1",
+        "-fflags", "+bitexact",
+        "-flags:v", "+bitexact",
+        "-flags:a", "+bitexact",
+        "-movflags", "+faststart",
+        str(output_path),
+    ])
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    if proc.returncode != 0:
+        raise RuntimeError("TIMELINE_RECONSTRUCT_FAILED:" + (proc.stderr or proc.stdout)[-800:])

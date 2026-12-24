@@ -228,7 +228,7 @@ def synthesize(config: dict, country: str, gender: str, bucket_group: str, seed:
     retries = max(1, int(config["face_retries"]))
     fallback = None
     relaxed_fallback = None
-    relax_accept_from = max(4, retries // 2)
+    relax_accept_from = max(4, retries // 2) if retries >= 6 else max(1, retries - 1)
     workdir.mkdir(parents=True, exist_ok=True)
     worker = None
     use_warm_worker = generate_image is _DEFAULT_GENERATE_IMAGE and bool(config.get("mflux_model"))

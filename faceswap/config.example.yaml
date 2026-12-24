@@ -5,7 +5,7 @@ temp_dir: ""                    # empty = system temp; set an external SSD path 
 providers: auto                 # auto = CoreML then CPU; cpu = CPU only
 mflux_model: filipstrand/Z-Image-Turbo-mflux-4bit
 mflux_command: mflux-generate-z-image-turbo
-mflux_steps: 8
+mflux_steps: 4
 mflux_size: 512
 swapper_model: hyperswap_1a_256
 enhancer_enabled: false
@@ -19,7 +19,7 @@ yaw_fade_start_deg: 50.0
 yaw_fade_end_deg: 65.0
 mask_blur: 0.12
 sample_interval_s: 0.25
-face_retries: 10
+face_retries: 3
 crf: 18
 swap_passes: 2
 frame_stride_60fps: 2

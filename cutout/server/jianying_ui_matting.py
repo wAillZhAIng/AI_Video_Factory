@@ -77,6 +77,45 @@ _MASKINFO_TIMESTAMP_TOLERANCE_FRACTION = 0.25
 _PIXEL_MASK_WIDTH = 256
 _PIXEL_MASK_HEIGHT = 448
 _PIXEL_MASK_BYTES = _PIXEL_MASK_WIDTH * _PIXEL_MASK_HEIGHT
+
+
+def _resolve_pixel_mask_shape(
+    mask_paths: list[Path],
+    source_info: dict[str, float | int] | None = None,
+) -> tuple[int, int, int] | None:
+    """Resolve Jianying 8-bit raw pixel mask (width, height, byte_size).
+
+    Standard 9:16 clips emit 256x448 (114,688 bytes). Non-standard aspect ratios
+    (e.g. 720x1284 -> 256x464 = 118,784 bytes) align the scaled long edge to
+    16-pixel macroblocks while keeping the short edge at 256.
+    """
+    if not mask_paths:
+        return None
+    try:
+        sizes = {path.stat().st_size for path in mask_paths}
+    except OSError:
+        return None
+    if len(sizes) != 1:
+        return None
+    mask_bytes = next(iter(sizes))
+    if mask_bytes <= 0:
+        return None
+    if mask_bytes == _PIXEL_MASK_BYTES:
+        return (_PIXEL_MASK_WIDTH, _PIXEL_MASK_HEIGHT, _PIXEL_MASK_BYTES)
+    sw = int((source_info or {}).get("width") or 0)
+    sh = int((source_info or {}).get("height") or 0)
+    if sw > 0 and sh > 0 and mask_bytes % 256 == 0:
+        other = mask_bytes // 256
+        if other >= 128 and other % 16 == 0:
+            if sw <= sh:
+                expected_h = int(round((sh * 256.0 / sw) / 16.0)) * 16
+                if abs(other - expected_h) <= 16:
+                    return (256, other, mask_bytes)
+            else:
+                expected_w = int(round((sw * 256.0 / sh) / 16.0)) * 16
+                if abs(other - expected_w) <= 16:
+                    return (other, 256, mask_bytes)
+    return None
 _ALPHA_PIXEL_FORMAT_PREFIXES = ("yuva", "gbrap", "gbrapf", "gray8a", "gray16a")
 _ALPHA_PIXEL_FORMATS = {
     "rgba", "argb", "bgra", "abgr", "ya8", "ya16be", "ya16le", "ya32be", "ya32le",
@@ -904,11 +943,24 @@ def _set_export_profile_live_qt(dlg_name: str) -> dict[str, object]:
     if not ultra_rect or not res_rect or not fps_rect:
         raise RuntimeError("JIAN_YING_EXPORT_SETTING_CONTROL_UNAVAILABLE: live_qt_controls")
 
-    # 1) 一键超清 toggle
+    # 1) 一键超清 toggle (retry up to 3 times in case panel animation or popup delays the state flip)
     if not _switch_is_on_cyan(*ultra_rect):
-        _swift_click(ultra_rect[0] + max(1, ultra_rect[2] // 2), ultra_rect[1] + max(1, ultra_rect[3] // 2))
-        time.sleep(0.6)
+        for attempt in range(3):
+            if attempt > 0:
+                refreshed_ultra = _query_rects(["automationvideoEnhanceCheckBtn"]).get("automationvideoEnhanceCheckBtn")
+                if refreshed_ultra:
+                    ultra_rect = refreshed_ultra
+            _swift_click(ultra_rect[0] + max(1, ultra_rect[2] // 2), ultra_rect[1] + max(1, ultra_rect[3] // 2))
+            for _ in range(4):
+                time.sleep(0.35)
+                if _switch_is_on_cyan(*ultra_rect):
+                    break
+            if _switch_is_on_cyan(*ultra_rect):
+                break
+            print(f"[jianying-rpa] ultra_clear_retry attempt={attempt + 1} rect={ultra_rect}", flush=True)
     if not _switch_is_on_cyan(*ultra_rect):
+        ultra_ocr = _swift_ocr_rect(ultra_rect[0] - 80, ultra_rect[1] - 12, ultra_rect[2] + 120, ultra_rect[3] + 24)
+        print(f"[jianying-rpa] ultra_clear_failed rect={ultra_rect} ocr={ultra_ocr}", flush=True)
         raise RuntimeError("JIAN_YING_EXPORT_ULTRA_CLEAR_NOT_ENABLED")
 
     # Toggling 一键超清 expands the panel and shifts lower controls downward (~19px).
@@ -2113,10 +2165,7 @@ def _changed_matting_candidate(
                 continue
         except OSError:
             continue
-        try:
-            if any(path.stat().st_size != _PIXEL_MASK_BYTES for path in pixel_masks):
-                continue
-        except OSError:
+        if _resolve_pixel_mask_shape(pixel_masks, source_info) is None:
             continue
         # VFR TikTok clips often report r_frame_rate=60 while Jianying quantizes
         # *_0_<duration_us>.mp4 to a frame boundary; allow the same 100ms
@@ -2202,7 +2251,7 @@ def _changed_matting_candidate(
                     or len(changed_pixel_masks) != len(pixel_masks)):
                 continue
             try:
-                if any(p.stat().st_size != _PIXEL_MASK_BYTES for p in pixel_masks):
+                if _resolve_pixel_mask_shape(pixel_masks, source_info) is None:
                     continue
                 mask_bytes = sum(p.stat().st_size for p in masks)
                 pixel_mask_bytes = sum(p.stat().st_size for p in pixel_masks)
@@ -2301,11 +2350,15 @@ def _validate_pixel_mask_sequence(
     paths = [Path(path) for path in mask_paths]
     if len(paths) != frame_count:
         raise RuntimeError("JIAN_YING_PIXEL_MASK_FRAME_COUNT_MISMATCH")
+    shape = _resolve_pixel_mask_shape(paths, source_info)
+    if shape is None:
+        raise RuntimeError("JIAN_YING_PIXEL_MASK_SHAPE_INVALID")
+    mask_width, mask_height, mask_bytes = shape
     ordered: list[tuple[int, Path]] = []
     for path in paths:
         if path.is_symlink() or not path.is_file() or not path.name.isdigit():
             raise RuntimeError("JIAN_YING_PIXEL_MASK_PATH_INVALID")
-        if path.stat().st_size != _PIXEL_MASK_BYTES:
+        if path.stat().st_size != mask_bytes:
             raise RuntimeError("JIAN_YING_PIXEL_MASK_SHAPE_INVALID")
         ordered.append((int(path.name), path))
     ordered.sort(key=lambda item: item[0])
@@ -2361,12 +2414,12 @@ def _validate_pixel_mask_sequence(
     near_opaque_frames = 0
     for index, (_, path) in enumerate(ordered):
         data = path.read_bytes()
-        if len(data) != _PIXEL_MASK_BYTES:
+        if len(data) != mask_bytes:
             raise RuntimeError("JIAN_YING_PIXEL_MASK_SHAPE_INVALID")
         digest.update(data)
         alpha_sum = sum(data)
         total_alpha += alpha_sum
-        coverage = alpha_sum / (_PIXEL_MASK_BYTES * 255)
+        coverage = alpha_sum / (mask_bytes * 255)
         if coverage <= 0.005:
             near_transparent_frames += 1
         elif coverage >= 0.995:
@@ -2380,18 +2433,18 @@ def _validate_pixel_mask_sequence(
                 "frame_index": index, "min_alpha": minimum,
                 "max_alpha": maximum, "unique_values": unique_count,
             })
-    mean_coverage = total_alpha / (frame_count * _PIXEL_MASK_BYTES * 255)
+    mean_coverage = total_alpha / (frame_count * mask_bytes * 255)
     if segmented_samples == 0 or mean_coverage <= 0.002 or mean_coverage >= 0.998:
         raise RuntimeError("JIAN_YING_PIXEL_MASK_CONTENT_INVALID")
     return {
         "source_sha256": source_sha256,
         "source_copy_path": str(copy_path),
-        "mask_width": _PIXEL_MASK_WIDTH,
-        "mask_height": _PIXEL_MASK_HEIGHT,
+        "mask_width": mask_width,
+        "mask_height": mask_height,
         "mask_frames": frame_count,
         "mask_fps": fps,
         "mask_sha256": digest.hexdigest(),
-        "mean_foreground_coverage": total_alpha / (frame_count * _PIXEL_MASK_BYTES * 255),
+        "mean_foreground_coverage": total_alpha / (frame_count * mask_bytes * 255),
         "transparent_frames": near_transparent_frames,
         "opaque_frames": near_opaque_frames,
         "mocf_path": str(Path(mocf_path).resolve()) if mocf_path is not None else None,
@@ -2720,8 +2773,16 @@ def _validate_exported_mov(
     width, height = int(result["width"]), int(result["height"])
     fps, average_fps = float(result["fps"]), float(result.get("avg_fps", result["fps"]))
     duration = float(result["duration"])
-    expected_dimensions = (1920, 1080) if source_width > source_height else (1080, 1920)
-    if (width, height) != expected_dimensions:
+    standard_dimensions = (1920, 1080) if source_width > source_height else (1080, 1920)
+    if source_width > source_height:
+        scaled_w = max(2, int(round(source_width * (1080.0 / source_height) / 2.0)) * 2)
+        expected_dimensions = (scaled_w, 1080)
+    else:
+        scaled_h = max(2, int(round(source_height * (1080.0 / source_width) / 2.0)) * 2)
+        expected_dimensions = (1080, scaled_h)
+    matches_expected = abs(width - expected_dimensions[0]) <= 2 and abs(height - expected_dimensions[1]) <= 2
+    matches_standard = (width, height) == standard_dimensions
+    if not (matches_expected or matches_standard):
         raise RuntimeError(
             f"JIAN_YING_EXPORT_RESOLUTION_MISMATCH: actual={width}x{height} expected={expected_dimensions[0]}x{expected_dimensions[1]}"
         )
@@ -2739,6 +2800,8 @@ def _validate_exported_mov(
         "path": str(path),
         "width": width,
         "height": height,
+        "source_width": source_width,
+        "source_height": source_height,
         "fps": fps,
         "avg_fps": average_fps,
         "duration": duration,
@@ -3591,14 +3654,17 @@ def _mov_to_prores4444(
                     if max_drift_us > 20_000:  # >20ms drift vs uniform CFR
                         use_vfr_concat = True
 
+            mask_w = int(mask_evidence.get("mask_width") or _PIXEL_MASK_WIDTH)
+            mask_h = int(mask_evidence.get("mask_height") or _PIXEL_MASK_HEIGHT)
+            mask_bytes = mask_w * mask_h
             if use_vfr_concat:
-                pgm_header = f"P5\n{_PIXEL_MASK_WIDTH} {_PIXEL_MASK_HEIGHT}\n255\n".encode("ascii")
+                pgm_header = f"P5\n{mask_w} {mask_h}\n255\n".encode("ascii")
                 concat_path = Path(temp_root.name) / "masks.ffconcat"
                 concat_lines = ["ffconcat version 1.0"]
                 default_step_s = max(1e-6, 1.0 / float(input_rate))
                 for idx, mask_path in enumerate(ordered_paths):
                     data = Path(mask_path).read_bytes()
-                    if len(data) != _PIXEL_MASK_BYTES:
+                    if len(data) != mask_bytes:
                         raise RuntimeError("JIAN_YING_PIXEL_MASK_SHAPE_CHANGED")
                     pgm_name = f"m_{idx:06d}.pgm"
                     (Path(temp_root.name) / pgm_name).write_bytes(pgm_header + data)
@@ -3617,12 +3683,12 @@ def _mov_to_prores4444(
                 with raw_masks_path.open("wb") as stream:
                     for mask_path in ordered_paths:
                         data = Path(mask_path).read_bytes()
-                        if len(data) != _PIXEL_MASK_BYTES:
+                        if len(data) != mask_bytes:
                             raise RuntimeError("JIAN_YING_PIXEL_MASK_SHAPE_CHANGED")
                         stream.write(data)
                 mask_input_args = [
                     "-f", "rawvideo", "-pixel_format", "gray",
-                    "-video_size", f"{_PIXEL_MASK_WIDTH}x{_PIXEL_MASK_HEIGHT}",
+                    "-video_size", f"{mask_w}x{mask_h}",
                     "-framerate", f"{input_rate.numerator}/{input_rate.denominator}",
                     "-i", str(raw_masks_path),
                 ]

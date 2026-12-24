@@ -2,12 +2,23 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
+from urllib.parse import urlsplit
 import uuid
 from pathlib import Path
 
 from common import command, file_hash, save_json
-from shadowbot_chatgpt import fixed_chat_url
+from shadowbot_chatgpt import fixed_chat_url as _legacy_fixed_chat_url
+
+_GEMINI_FIXED_PATH_RE = re.compile(r"^(?:/u/\d+)?/app/[A-Za-z0-9_-]{8,64}/?$")
+
+
+def fixed_chat_url(value: str) -> str:
+    url = urlsplit(str(value or "").strip())
+    if url.scheme == "https" and url.netloc == "gemini.google.com" and _GEMINI_FIXED_PATH_RE.fullmatch(url.path):
+        return "https://gemini.google.com" + url.path.rstrip("/")
+    return _legacy_fixed_chat_url(value)
 
 
 def image_dimensions(path: Path) -> tuple[int, int]:

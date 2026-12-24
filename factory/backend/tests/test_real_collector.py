@@ -1,4 +1,6 @@
 import asyncio
+from dataclasses import asdict
+import sys
 import tempfile
 import threading
 import time
@@ -11,6 +13,7 @@ from fastapi.testclient import TestClient
 
 from app.config import Settings
 from app.integrations.contracts import CollectorResult
+from app.integrations.process_runner import ProcessRunner
 from app.main import create_app
 from app.repository import StateRepository
 
@@ -76,6 +79,91 @@ class RealCollectorTests(unittest.TestCase):
                 return detail
             time.sleep(.01)
         self.fail("isolated test task did not finish")
+
+    def check_event_backpressure(self, fail_event=False):
+        task_id = self.create()
+        collector = self.app.state.collector
+        async def scenario():
+            entered, release = asyncio.Event(), asyncio.Event()
+            child_finished = threading.Event()
+            persisted, results = [], []
+            original_event = collector._event
+            original_collect = self.adapter.collect_one
+            async def persist(task, run, event):
+                entered.set()
+                await release.wait()
+                persisted.append(event["type"])
+                if fail_event and event["type"] == "CHUNK_READY":
+                    raise OSError("isolated event write failure")
+                await original_event(task, run, event)
+            async def collect(context, on_event, cancel_event, run_id):
+                result = await asyncio.to_thread(ProcessRunner().run,
+                    [sys.executable, "-c", "print('FACTORY_EVENT '+__import__('json').dumps({'type':'CHUNK_READY'}))"],
+                    cwd=self.root, log_dir=self.root / "child", on_event=on_event, cancel_event=cancel_event)
+                results.append(result)
+                child_finished.set()
+                raw = await original_collect(context, lambda event: None, cancel_event, run_id)
+                raw["_process"] = asdict(result)
+                return raw
+            collector._event, self.adapter.collect_one = persist, collect
+            queued = await collector.queue(task_id)
+            job = asyncio.create_task(collector.run(task_id, queued["run_id"]))
+            try:
+                await asyncio.wait_for(entered.wait(), 3)
+                self.assertTrue(await asyncio.to_thread(child_finished.wait, 2),
+                    "database backpressure must not hold ProcessRunner or kill its child")
+                self.assertFalse(job.done(), "terminal state must wait for ordered event persistence")
+            finally:
+                release.set()
+                await asyncio.wait_for(job, 5)
+            self.assertEqual(results[0].exit_code, 0)
+            self.assertEqual(persisted, ["PROCESS_STARTED", "CHUNK_READY", "process_finished"])
+            run = collector.repository.read_run(queued["run_id"])
+            self.assertEqual(run["exit_code"], 0)
+            self.assertEqual(run["pid"], results[0].pid)
+            self.assertEqual(run["status"], "failed" if fail_event else "success")
+            self.assertEqual(run.get("error_code"), "PROCESS_EVENT_PERSISTENCE_FAILED" if fail_event else None)
+        self.client.portal.call(scenario)
+
+    def test_slow_event_persistence_does_not_kill_collector(self):
+        self.check_event_backpressure()
+
+    def test_event_write_failure_preserves_exit_and_finishes_run(self):
+        self.check_event_backpressure(fail_event=True)
+
+    def test_cancel_waits_for_child_and_terminal_event_before_finalizing(self):
+        task_id = self.create()
+        collector = self.app.state.collector
+        async def scenario():
+            entered = asyncio.Event()
+            observed, results = [], []
+            original_event = collector._event
+            original_collect = self.adapter.collect_one
+            async def persist(task, run, event):
+                observed.append(event["type"])
+                await original_event(task, run, event)
+                if event["type"] == "PROCESS_STARTED":
+                    entered.set()
+            async def collect(context, on_event, cancel_event, run_id):
+                result = await asyncio.to_thread(ProcessRunner().run,
+                    [sys.executable, "-c", "import time; time.sleep(30)"],
+                    cwd=self.root, log_dir=self.root / "cancel-child", on_event=on_event, cancel_event=cancel_event)
+                results.append(result)
+                return await original_collect(context, lambda event: None, cancel_event, run_id)
+            collector._event, self.adapter.collect_one = persist, collect
+            queued = await collector.queue(task_id)
+            job = asyncio.create_task(collector.run(task_id, queued["run_id"]))
+            await asyncio.wait_for(entered.wait(), 3)
+            job.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(job, 5)
+            self.assertTrue(results[0].cancelled)
+            self.assertEqual(observed[-1], "process_finished")
+            self.assertNotIn(queued["run_id"], collector.active)
+            run = collector.repository.read_run(queued["run_id"])
+            self.assertEqual(run["error_code"], "UNKNOWN_EXTERNAL_REQUEST")
+            self.assertEqual(run["exit_code"], results[0].exit_code)
+        self.client.portal.call(scenario)
 
     def test_country_contexts_are_independent_and_dry_run_never_collects(self):
         one, two = self.create(), self.create("FR")

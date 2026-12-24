@@ -105,7 +105,8 @@ def _configured_probe_conversation(target_url):
             if sep and key.strip() == 'rpa_chatgpt_url':
                 values.append(value.split(' #', 1)[0].strip().strip('"\'').rstrip('/'))
         return (len(values) == 1 and values[0] == target_url.rstrip('/')
-                and bool(re.fullmatch(r'https://chatgpt\.com/c/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}', values[0])))
+                and (bool(re.fullmatch(r'https://chatgpt\.com/c/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}', values[0]))
+                     or bool(re.fullmatch(r'https://gemini\.google\.com(?:/u/\d+)?/app/[A-Za-z0-9_-]{8,64}', values[0]))))
     except (OSError, UnicodeError):
         return False
 
@@ -2745,6 +2746,19 @@ def main(args):
         return run_approved_background_retry(Path(args['request_path']))
     if request.get('action')==APPROVED_EXISTING_ACTION:
         return run_approved_existing_image_capture(Path(args['request_path']))
+    if str(request.get("chatgpt_url", "")).strip().startswith("https://gemini.google.com/"):
+        import importlib, sys
+        here = str(Path(__file__).resolve().parent)
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import factory_shadowbot_gemini
+        factory_shadowbot_gemini = importlib.reload(factory_shadowbot_gemini)
+        return factory_shadowbot_gemini.run_gemini(
+            legacy_consumer(),
+            request_path,
+            request,
+            download_only=bool(args.get("download_only")),
+        )
     system_recovery_requested = system_page_presubmit_recovery(request_path, request)
     legacy = legacy_consumer()
     original_control, original_download = legacy.control, legacy.download_image

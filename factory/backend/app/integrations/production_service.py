@@ -86,8 +86,37 @@ DEFAULT_POLICY = {"concurrency": 1, "auto_advance": True, "auto_resume": True,
                   "quality_thresholds": {}}
 
 
+def _reconciled_prompt_response_run(state, task, run, storage_root):
+    """Verify replayable proof that a saved prompt_response.json resolved this run."""
+    if not storage_root or not isinstance(run, dict) or not isinstance(task, dict):
+        return False
+    if (run.get('stage') != 'prompt' or run.get('provider') != 'LegacyPromptAdapter'
+            or run.get('error_code') != 'UNKNOWN_EXTERNAL_REQUEST'):
+        return False
+    rec = (task.get('context') or {}).get('production', {}).get('reconciled_prompt_response')
+    if not isinstance(rec, dict) or rec.get('status') != 'RECONCILED':
+        return False
+    if run.get('id') not in (rec.get('resolved_run_ids') or []):
+        return False
+    cache_identity = str(rec.get('cache_identity') or '').strip()
+    expected_sha = str(rec.get('response_sha256') or '').strip()
+    if not cache_identity or not expected_sha or '/' in cache_identity or '\\' in cache_identity or '..' in cache_identity:
+        return False
+    root = Path(storage_root).resolve()
+    project_id = task.get('project_id') or 'proj-local'
+    resp_path = (root / 'projects' / project_id / 'tasks' / task['id']
+                 / 'metadata' / 'production' / 'shared' / 'prompt' / 'cache' / cache_identity / 'prompt_response.json').resolve()
+    if not resp_path.is_relative_to(root) or not resp_path.is_file():
+        return False
+    if file_hash(resp_path) != expected_sha:
+        return False
+    ready_ordinals = {p.get('ordinal') for p in state.get('prompts', [])
+                      if p.get('task_id') == task['id'] and p.get('status') == 'READY'}
+    return ready_ordinals == set(range(1, 21))
+
+
 def _resolved_adoption_run(state, run, storage_root):
-    """Only a completely replayable BG09 or BG10 proof resolves its own old run."""
+    """Only a completely replayable BG09, BG10 or saved prompt_response proof resolves its own old run."""
     if not storage_root or not isinstance(run, dict):
         return False
     try:
@@ -97,7 +126,9 @@ def _resolved_adoption_run(state, run, storage_root):
         from app.integrations.background_skip import skipped_background_run
 
         task = next(t for t in state.get('tasks', []) if t.get('id') == run.get('task_id'))
-        if retired_background_run(state, task, run, storage_root) or skipped_background_run(state, task, run, storage_root):
+        if (retired_background_run(state, task, run, storage_root)
+                or skipped_background_run(state, task, run, storage_root)
+                or _reconciled_prompt_response_run(state, task, run, storage_root)):
             return True
         for validator in (reconciled_existing_background, reconciled_explicit_background_retry):
             proof = validator(state, task, storage_root=storage_root)
@@ -1373,7 +1404,8 @@ class ProductionService:
             entry = self._person_pipeline_entry(task, asset)
             entry_stage, entry_prompt_id = entry["stage"], entry.get("prompt_id")
             active_runs = [row for row in state["runs"] if row["task_id"] == task_id and row["status"] in {"queued", "running", "verifying"}]
-            active_batch = next((batch for batch in state["batches"] if task_id in batch.get("task_ids", []) and batch.get("status") in ACTIVE_BATCHES), None)
+            active_batch = next((batch for batch in state["batches"] if task_id in batch.get("task_ids", []) and batch.get("status") in ACTIVE_BATCHES
+                                 and self._batch_lane(state, batch) == "production"), None)
             if active_runs or active_batch:
                 batch_id = active_batch["id"] if active_batch else production.get("batch_id")
                 stage = active_runs[-1].get("stage") if active_runs else (production.get("waiting", {}).get("stage") or entry_stage)
@@ -1875,7 +1907,8 @@ class ProductionService:
                     live['last_error'] = {'code':str(exc.detail).split('：',1)[0], 'message':str(exc.detail), 'at':now()}
             await asyncio.to_thread(self.repository.mutate, identity_wait)
             return
-        if any(b.get('status') in {'QUEUED','RUNNING','PAUSED'} and task['id'] in b.get('task_ids', []) for b in state['batches']): return
+        if any(b.get('status') in {'QUEUED','RUNNING','PAUSED'} and task['id'] in b.get('task_ids', [])
+               and self._batch_lane(state, b) == 'production' for b in state['batches']): return
         if any(r.get('task_id') == task['id'] and (r.get('status') in {'queued','running','verifying'}
                 or (not self._allow_duplicate_billing() and r.get('error_code') == 'UNKNOWN_EXTERNAL_REQUEST' and not _resolved_adoption_run(state,r,self.settings.storage_root)))
                for r in state['runs']): return
@@ -2096,8 +2129,11 @@ class ProductionService:
                     'alpha_sha256':member['alpha_sha256'], 'source_sha256':member['source_sha256'],
                     'background_sha256':background['sha256'], 'output_sha256':composition['sha256']}
                 frames = person['probe_metadata']['frame_count']
-                if (any(manifest.get(key) != value for key, value in expected.items()) or not frames
-                        or any(manifest.get(key, {}).get('frame_count') != frames for key in ('source_media', 'output_media'))):
+                reconstructed = bool(manifest.get('timeline_reconstructed'))
+                out_frames = manifest.get('output_media', {}).get('frame_count')
+                frames_ok = (manifest.get('source_media', {}).get('frame_count') == frames
+                             and (bool(out_frames and out_frames > 0) if reconstructed else out_frames == frames))
+                if (any(manifest.get(key) != value for key, value in expected.items()) or not frames or not frames_ok):
                     return False
                 manifest_hash = hashlib.sha256(manifest_bytes).hexdigest()
                 if prompt['ordinal'] == 1 and manifest_hash != first['manifest_sha256']:
@@ -6517,6 +6553,186 @@ class ProductionService:
             "repair_strategy": "启动已核验的 Factory 主流程并核验无付费探针", "dependency_repair": outcome,
             "message": message}
 
+    def _reconcile_saved_prompt_response(self, state, task):
+        """Validate and register an already-saved prompt_response.json with zero external requests."""
+        import importlib.util
+        import sys
+
+        task_id = task["id"]
+        task_ctx = (task.get("context") or {}).get("task_context") or {}
+        if not task_ctx.get("context_id"):
+            return None
+        source = next((a for a in reversed(state.get("assets", []))
+                       if a.get("task_id") == task_id and a.get("type") == "source"
+                       and a.get("registry_status") == "registered" and a.get("sha256")), None)
+        if not source:
+            return None
+        root = Path(self.settings.storage_root).resolve()
+        project_id = task.get("project_id") or "proj-local"
+        cache_root = (root / "projects" / project_id / "tasks" / task_id
+                      / "metadata" / "production" / "shared" / "prompt" / "cache").resolve()
+        if not cache_root.is_relative_to(root) or not cache_root.is_dir():
+            return None
+        prompts_mod_path = (Path(self.settings.legacy_video_auto_root) / "prompts.py").resolve()
+        if not prompts_mod_path.is_file():
+            return None
+        spec = importlib.util.spec_from_file_location("_studio_reconcile_prompts", str(prompts_mod_path))
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        legacy_dir = str(prompts_mod_path.parent)
+        added_sys_path = legacy_dir not in sys.path
+        if added_sys_path:
+            sys.path.insert(0, legacy_dir)
+        try:
+            spec.loader.exec_module(mod)
+        finally:
+            if added_sys_path and legacy_dir in sys.path:
+                sys.path.remove(legacy_dir)
+
+        unknown_prompt_runs = [
+            r for r in state.get("runs", [])
+            if r.get("task_id") == task_id and r.get("stage") == "prompt"
+            and r.get("provider") == "LegacyPromptAdapter"
+            and r.get("error_code") == "UNKNOWN_EXTERNAL_REQUEST"
+        ]
+        if not unknown_prompt_runs:
+            return None
+        latest_run_id = unknown_prompt_runs[-1]["id"]
+
+        for resp_path in sorted(cache_root.glob("*/prompt_response.json"), reverse=True):
+            req_path = resp_path.with_name("prompt_request.json")
+            if not resp_path.resolve().is_relative_to(root) or not req_path.is_file():
+                continue
+            try:
+                req_data = json.loads(req_path.read_text(encoding="utf-8"))
+                resp_data = json.loads(resp_path.read_text(encoding="utf-8"))
+                identity = resp_data.get("identity") or {}
+                if (req_data.get("status") != "response_saved"
+                        or req_data.get("identity") != identity
+                        or identity.get("context_id") != task_ctx.get("context_id")
+                        or identity.get("source_sha256") != source["sha256"]):
+                    continue
+                observations, jobs = mod._validate_response(resp_data["response"], identity["planning_options"])
+            except Exception:
+                continue
+            cache_dir = resp_path.parent
+            cache_id = cache_dir.name
+            prompts_json_path = cache_dir / "prompts.json"
+            if not prompts_json_path.is_file():
+                prompts_payload = {
+                    "identity": identity,
+                    "context": {k: task_ctx.get(k) for k in ("task_id", "context_id", "country", "keyword", "product_id", "video_id", "source_document", "source_row") if k in task_ctx},
+                    "method": "vision_api",
+                    "model": identity.get("model", ""),
+                    "endpoint": identity.get("endpoint", ""),
+                    "visual_observations": observations,
+                    "contact_sheet": str(cache_dir / "prompt_contact_sheet.jpg"),
+                    "limitation": "Observations are model interpretations of sampled frames, not complete video verification.",
+                    "jobs": jobs,
+                }
+                mod.save_json(prompts_json_path, prompts_payload)
+            records_dir = cache_dir / "records"
+            records_dir.mkdir(parents=True, exist_ok=True)
+            records = []
+            for job in jobs:
+                rec_payload = {
+                    "task_id": task_id,
+                    "context_id": task_ctx.get("context_id", ""),
+                    "country": task_ctx.get("country", task.get("country", "")),
+                    "keyword": task_ctx.get("keyword", task.get("keyword", "")),
+                    "product_id": task_ctx.get("product_id", task.get("product_id", "")),
+                    "video_id": task_ctx.get("video_id", ""),
+                    "source_document": task_ctx.get("source_document", ""),
+                    "source_row": task_ctx.get("source_row"),
+                    "id": job["id"],
+                    "scene": job["scene"],
+                    "prompt": job["prompt"],
+                    "negative_prompt": job["negative_prompt"],
+                    "status": "READY",
+                    "cache_identity": cache_id,
+                }
+                rec_file = records_dir / f"{job['id']}.json"
+                if not rec_file.is_file():
+                    mod.save_json(rec_file, rec_payload)
+                records.append(rec_payload)
+
+            resp_sha = file_hash(resp_path)
+            resolved_ids = [r["id"] for r in unknown_prompt_runs]
+
+            def apply_reconcile(current):
+                live_task = find(current, "tasks", task_id)
+                live_prod = live_task.setdefault("context", {}).setdefault("production", {})
+                added = 0
+                for rec in records:
+                    fp = hashlib.sha256(json.dumps(
+                        {k: rec.get(k) for k in ("cache_identity", "id", "prompt", "negative_prompt")},
+                        sort_keys=True,
+                    ).encode()).hexdigest()
+                    if any(p["task_id"] == task_id and p.get("fingerprint") == fp for p in current["prompts"]):
+                        continue
+                    current["prompts"].append({
+                        "id": new_id("prompt"), "task_id": task_id, "prompt": rec["prompt"],
+                        "negative_prompt": rec["negative_prompt"], "provider": "chatgpt_rpa",
+                        "scene_type": rec.get("scene", ""), "style": "", "lighting": "", "color": "",
+                        "aspect_ratio": "9:16", "created_at": now(), "ordinal": int(rec["id"][2:]),
+                        "status": "READY", "processing_run_id": latest_run_id, "fingerprint": fp,
+                    })
+                    added += 1
+                live_prod["reconciled_prompt_response"] = {
+                    "status": "RECONCILED",
+                    "cache_identity": cache_id,
+                    "response_sha256": resp_sha,
+                    "resolved_run_ids": resolved_ids,
+                    "registered_prompts": 20,
+                    "added_prompts": added,
+                    "paid_requests": 0,
+                    "reconciled_at": now(),
+                }
+                live_prod.pop("waiting", None)
+                live_task.update(current_stage="background", updated_at=now())
+                task_stage(current, task_id, "prompt").update(status="success")
+                audit(current, "production.prompt_response_reconciled", latest_run_id,
+                      f"零费用核对已落盘 prompt_response.json（{cache_id[:12]}），入库 20 条提示词，未重发外部请求", task_id)
+            self.repository.mutate(apply_reconcile)
+            return {"cache_identity": cache_id, "response_sha256": resp_sha, "resolved_run_ids": resolved_ids}
+        return None
+
+    def _reconcile_dead_local_compose(self, task_id, run_id):
+        """Mark a confirmed-dead local zero-cost compose run as interrupted."""
+        def change(state):
+            run = next((row for row in state["runs"] if row["id"] == run_id and row["task_id"] == task_id), None)
+            if (run is None or run.get("stage") != "compose"
+                    or run.get("provider") != "VideoFusionComposeAdapter"
+                    or run.get("status") not in {"queued", "running"}):
+                return False
+            pid = run.get("pid")
+            if not isinstance(pid, int) or pid <= 0:
+                return False
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                return False
+            else:
+                return False
+            run.update(
+                status="failed",
+                error_code="LOCAL_EXECUTION_INTERRUPTED",
+                error_message="本地合成进程已退出；保留运行记录与已验证资产，通过当前恢复流程继续",
+                finished_at=now(),
+            )
+            audit(
+                state,
+                "production.dead_local_compose_reconciled",
+                run_id,
+                f"已核实本地零付费合成进程 PID {pid} 已退出，标记 LOCAL_EXECUTION_INTERRUPTED，允许继续",
+                task_id,
+            )
+            return True
+        return self.repository.mutate(change)
+
     async def reconcile_failure(self, task_id, *, _from_pending=False):
         """Reconcile an external failure without resubmitting a paid request.
 
@@ -6527,6 +6743,10 @@ class ProductionService:
         """
         self._history_guard(task_ids=[task_id])
         plan = await asyncio.to_thread(self.repair_plan, task_id)
+        if plan.get("status") == "RUNNING" and plan.get("stage") == "compose" and plan.get("run_id"):
+            cleared = await asyncio.to_thread(self._reconcile_dead_local_compose, task_id, plan["run_id"])
+            if cleared:
+                plan = await asyncio.to_thread(self.repair_plan, task_id)
         if plan.get('action') == 'OPEN_PERSON_SERIAL_QUEUE' or plan.get('known_bug_id') == 'AI-UNKNOWN-REQUEST':
             return {**plan, 'accepted':False, 'reconciled':False, 'paid_requests':0}
         if plan.get("status") != "WAITING_MANUAL":
@@ -6549,6 +6769,11 @@ class ProductionService:
                     "message": "已有生产队列正在运行；一键修复请求已保存，队列空闲且当前任务授权就绪后自动继续，不重复提交外部请求"}
         if stage == "prompt":
             ready = [row for row in state.get("prompts", []) if row.get("task_id") == task_id and row.get("status") == "READY"]
+            if {row.get("ordinal") for row in ready} != set(range(1, 21)):
+                reconciled_prompt = await asyncio.to_thread(self._reconcile_saved_prompt_response, state, task)
+                if reconciled_prompt:
+                    state = await asyncio.to_thread(self.repository.state)
+                    ready = [row for row in state.get("prompts", []) if row.get("task_id") == task_id and row.get("status") == "READY"]
             if {row.get("ordinal") for row in ready} == set(range(1, 21)):
                 outcome = await self.continue_task(task_id, stage="background", explicit=True)
                 return {**plan, **outcome, "reconciled": True,
@@ -6957,8 +7182,13 @@ class ProductionService:
                 except Exception as exc:
                     await self._checkpoint(batch_id)
                     await asyncio.to_thread(self._task_failure, task_id, "PRODUCTION_ERROR", "生产阶段异常：" + type(exc).__name__)
-                task = find((await asyncio.to_thread(self.repository.state)), "tasks", task_id)
+                task = await asyncio.to_thread(self.repository.read_task, task_id)
+                task = find({"tasks": [task] if task is not None else []}, "tasks", task_id)
                 await asyncio.to_thread(self._item_update, batch_id, task_id, task["status"], task["current_stage"])
+                if self._batch_lane({}, initial) == "collector":
+                    handoff = getattr(self.collector, "_auto_handoff_source", None)
+                    if handoff is not None:
+                        await handoff(task_id)
                 await self.event(task_id, task["current_stage"], "当前任务结束，继续队列", task["status"])
             await self._checkpoint(batch_id)
             batch = find((await asyncio.to_thread(self.repository.state)), "batches", batch_id)
@@ -7018,7 +7248,8 @@ class ProductionService:
         await self._checkpoint(batch_id)
         if await asyncio.to_thread(self.repository.execution_disabled, task_id):
             raise HistoryRetiredStopped()
-        task = find((await asyncio.to_thread(self.repository.state)), "tasks", task_id)
+        task = await asyncio.to_thread(self.repository.read_task, task_id)
+        task = find({"tasks": [task] if task is not None else []}, "tasks", task_id)
         if task["status"] in {"SKIPPED", "CANCELLED", "QUARANTINED"}:
             raise TaskStopped()
         production = task["context"].get("production", {})
@@ -7206,7 +7437,8 @@ class ProductionService:
             await asyncio.to_thread(self._task_failure, task_id, "DECISION_NOT_CONFIRMED", "旧采集结果未确认通过")
             return
         await asyncio.to_thread(self._stage_status, task_id, "analysis", "success")
-        if production.get("requested_stage") in {"collector", "analysis"}:
+        if (production.get("requested_stage") in {"collector", "analysis"}
+                or self._batch_lane(state, find(state, "batches", batch_id)) == "collector"):
             await asyncio.to_thread(self._task_status, task_id, "COLLECTED", "collector")
             return
         await self._checkpoint(batch_id)
@@ -8823,6 +9055,8 @@ class ProductionService:
             row["status"] = "QUARANTINED" if task["status"] == "QUARANTINED" else status
             if stage:
                 row["stage"] = stage
+            if batch.get("active_task_id") == task_id and row["status"] not in {"QUEUED", "RUNNING"}:
+                batch["active_task_id"] = None
             batch["summary"] = {**batch.get("summary", {}), **self._summary(state, batch["task_ids"])}
             batch["updated_at"] = now()
         self.repository.mutate(change)
@@ -9001,7 +9235,7 @@ class ProductionService:
                     item.update(status="QUEUED", stage="collector")
                     audit(state, "collector.detection_restored", task["id"], "原指标快照续接首次AI检测；0搜索/0重复请求；保留隔离和Run历史", task["id"])
                 batch["items"] = [item for item in batch["items"] if item["task_id"] in eligible] + [item for item in batch["items"] if item["task_id"] not in eligible]
-                batch.update(active_task_id=None, updated_at=restored_at, summary=self._summary(state, batch["task_ids"]))
+                batch.update(active_task_id=None, updated_at=restored_at, summary={**batch.get("summary", {}), **self._summary(state, batch["task_ids"])})
                 audit(state, "production.restore_detection", batch_id, json.dumps({"restoration_id": restoration_id,
                     "task_ids": verified["eligible_task_ids"], "fingerprint": fingerprint, "status": "PAUSED"}, ensure_ascii=False, sort_keys=True))
             await asyncio.to_thread(self.repository.mutate, restore)
@@ -9103,7 +9337,7 @@ class ProductionService:
                     item.setdefault("environment_restorations", []).append(record)
                     task.update(status="QUEUED", updated_at=restored_at)
                     item["status"] = "QUEUED"
-                batch.update(status="PAUSED", active_task_id=None, updated_at=restored_at, summary=self._summary(current, batch["task_ids"]))
+                batch.update(status="PAUSED", active_task_id=None, updated_at=restored_at, summary={**batch.get("summary", {}), **self._summary(current, batch["task_ids"])})
                 audit(current, "production.restore_environment", batch_id,
                     f"正式恢复{len(verified['eligible_task_ids'])}个零Run环境预检失败项；旧错误记录保留，批次仍暂停，凭据{fingerprint}")
             await asyncio.to_thread(self.repository.mutate, restore)
@@ -9173,12 +9407,23 @@ class ProductionService:
         # important when a whole paused batch is being resumed.
         await asyncio.to_thread(self._history_guard, task_ids=[task_id] if task_id else (), batch_id=batch_id)
         queue = await asyncio.to_thread(self.queue)
+        state = await asyncio.to_thread(self.repository.state)
         if batch_id is not None and batch_id != queue.get("batch_id"):
-            raise HTTPException(409, "BATCH_CHANGED：队列已更新，请刷新后再操作")
+            # Collection and background production have independent live lanes.
+            # A newer batch in the other lane must not make this lane impossible
+            # to pause/resume. Still reject stale IDs within the same lane.
+            target = next((row for row in state["batches"] if row["id"] == batch_id), None)
+            lane = self._batch_lane(state, target) if target else None
+            peers = [row for row in state["batches"] if row["status"] in ACTIVE_BATCHES
+                     and self._batch_lane(state, row) == lane]
+            latest = max(peers, key=lambda row: row.get("created_at", ""), default=None)
+            if (target is None or target["status"] not in ACTIVE_BATCHES or latest["id"] != batch_id
+                    or lane == self._batch_lane(state, queue)):
+                raise HTTPException(409, "BATCH_CHANGED：队列已更新，请刷新后再操作")
+            queue = {**target, "batch_id": batch_id, "concurrency": 1}
         if task_id is not None and task_id not in queue.get("task_ids", []):
             raise HTTPException(409, "TASK_NOT_IN_CURRENT_BATCH：不会操作其它任务的队列")
         batch_id = queue.get("batch_id")
-        state = await asyncio.to_thread(self.repository.state)
         def review_approved(identifier):
             task = find(state, "tasks", identifier)
             production = task["context"].get("production", {})
@@ -9315,7 +9560,7 @@ class ProductionService:
                         raise HTTPException(409, "TASK_CHANGED：采集等待的任务已变化，未恢复")
                     production.pop("waiting")
                     task.update(status="QUEUED", updated_at=now())
-                batch.update(status="RUNNING", updated_at=now(), summary=self._summary(current, batch["task_ids"]))
+                batch.update(status="RUNNING", updated_at=now(), summary={**batch.get("summary", {}), **self._summary(current, batch["task_ids"])})
                 audit(current, "production.resume", batch_id, "显式恢复原批次；复用已核实指标、下载或本地 journal，保留已完成和 UNKNOWN 请求；授权范围内只首次提交尚未发送的分析", task_id)
             await asyncio.to_thread(self.repository.mutate, resume)
             if batch_id not in self.jobs:
@@ -9332,11 +9577,12 @@ class ProductionService:
         return self._summary(self.repository.state(), task_ids)
 
     def _summary(self, state, task_ids):
-        tasks = [row for row in state["tasks"] if row["id"] in task_ids]
-        assets = [row for row in state["assets"] if row["task_id"] in task_ids and row["registry_status"] == "registered" and self.business_asset(row)]
+        task_id_set = set(task_ids)
+        tasks = [row for row in state["tasks"] if row["id"] in task_id_set]
+        assets = [row for row in state["assets"] if row["task_id"] in task_id_set and row["registry_status"] == "registered" and self.business_asset(row)]
         business_reviews = {asset["id"] for asset in assets}
         decisions = Counter(row["collector_result"].get("decision") for row in tasks)
-        quality = [row for row in state["quality_assessments"] if row["task_id"] in task_ids and row.get("asset_id") in business_reviews]
+        quality = [row for row in state["quality_assessments"] if row["task_id"] in task_id_set and row.get("asset_id") in business_reviews]
         return {"project_ids": sorted({task["project_id"] for task in tasks}), "task_count": len(tasks),
             "approved_source_count": sum(any(record.get("status") == "approved" and record.get("confirmed_full_video_watermark_free") is True
                 and any(review["id"] == record["review_id"] and review["status"] == "approved" and review["issues"] == ["WATERMARK_UNVERIFIED"] for review in state["reviews"])
@@ -9346,8 +9592,8 @@ class ProductionService:
             "downloaded_count": sum(asset["type"] == "source" for asset in assets), "person_asset_count": sum(asset["type"] == "person" for asset in assets),
             "background_count": sum(asset["type"] == "background" for asset in assets), "compose_count": sum(asset["type"] == "compose" for asset in assets),
             "quality_pass": sum(row["status"] == "PASS" for row in quality), "quality_fail": sum(row["status"] == "FAIL" for row in quality),
-            "review_count": sum(row["task_id"] in task_ids and row["asset_id"] in business_reviews for row in state["reviews"]),
-            "failure_reasons": dict(Counter(row["code"] for row in state["errors"] if row["task_id"] in task_ids))}
+            "review_count": sum(row["task_id"] in task_id_set and row["asset_id"] in business_reviews for row in state["reviews"]),
+            "failure_reasons": dict(Counter(row["code"] for row in state["errors"] if row["task_id"] in task_id_set))}
 
     async def recover(self, *, active_run_ids=None):
         snapshot = self.repository.state()
@@ -9542,7 +9788,7 @@ class ProductionService:
                         task.update(status="QUEUED", updated_at=now())
                         changed = True
                     if changed:
-                        batch.update(status="QUEUED", updated_at=now(), summary=self._summary(state, batch["task_ids"]))
+                        batch.update(status="QUEUED", updated_at=now(), summary={**batch.get("summary", {}), **self._summary(state, batch["task_ids"])})
                         audit(state, "production.restart_resume", batch_id,
                             "仅恢复重启前已授权批次；沿用源、资产与 journal，不重复外部未知请求")
                     return changed

@@ -8,15 +8,35 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 CONSUMER_SHA256 = "65136b117031afe119e249ad3ee3d2101f2693474ec7a98675f95cfc46747187"
 SYSTEM_PAGE_DEBUGGER_ERROR = "Message:不能对系统页面启动Debugger,请确认目标网页是否正确\nCode:1,StackTrace:"
 CHROME_WINDOW_MISSING_ERROR = "Message:打开网页失败，错误消息: No current window\nCode:1,StackTrace:"
 EXTENSION_CONNECTION_ERROR = "请先安装影刀自动化扩展程序"
+CHATGPT_FIXED_RE = re.compile(r"https://chatgpt\.com/c/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}/?")
+GEMINI_FIXED_PATH_RE = re.compile(r"^(?:/u/\d+)?/app/[A-Za-z0-9_-]{8,64}/?$")
 
 
-def _confirmed_composer(editor):
+def is_gemini_url(value: str) -> bool:
+    url = urlsplit(str(value or "").strip())
+    return url.scheme == "https" and url.netloc == "gemini.google.com"
+
+
+def normalize_fixed_chat_url(value: str) -> str:
+    raw = str(value or "").strip()
+    if CHATGPT_FIXED_RE.fullmatch(raw):
+        return raw.rstrip("/")
+    url = urlsplit(raw)
+    if url.scheme == "https" and url.netloc == "gemini.google.com" and GEMINI_FIXED_PATH_RE.fullmatch(url.path):
+        return "https://gemini.google.com" + url.path.rstrip("/")
+    raise ValueError("RPA_FIXED_CHAT_REQUIRED")
+
+
+def _confirmed_composer(editor, *, is_gemini: bool = False):
+    if is_gemini:
+        return (editor.get('editable') == 'true' or editor.get('tag') == 'TEXTAREA') and not editor.get('disabled')
     # Exact attributes observed on the user's loaded fixed-conversation composer.
     return (editor.get('tag') == 'DIV' and editor.get('id') == ''
             and editor.get('role') == 'textbox' and editor.get('editable') == 'true'
@@ -42,8 +62,7 @@ def create_probe(storage_root: Path, chatgpt_url: str, consumer_path: Path, *, s
     # It only reads SNAPSHOT/NEW_IMAGE; a changed consumer cannot receive a probe ticket.
     if hashlib.sha256(Path(consumer_path).read_bytes()).hexdigest() != CONSUMER_SHA256:
         raise ValueError("RPA_UNPAID_PROBE_CONSUMER_CHANGED")
-    if not re.fullmatch(r"https://chatgpt\.com/c/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}/?", chatgpt_url):
-        raise ValueError("RPA_FIXED_CHAT_REQUIRED")
+    chatgpt_url = normalize_fixed_chat_url(chatgpt_url)
     storage_root = Path(storage_root).resolve()
     output = (storage_root / "rpa").resolve()
     if not output.is_relative_to(storage_root):
@@ -158,7 +177,12 @@ def probe_status(storage_root: Path, *, max_age_s=120) -> dict:
                           message="无付费 probe 回执已过期，不能使用历史回执声称影刀当前在线；请在当前固定对话重新领取 probe")
             return result
         snapshot = response.get("snapshot") or {}
-        if str(snapshot.get("url", "")).rstrip("/") != state["chatgpt_url"]:
+        target_is_gemini = is_gemini_url(state["chatgpt_url"])
+        try:
+            actual_url = normalize_fixed_chat_url(str(snapshot.get("url", "")))
+        except ValueError:
+            actual_url = str(snapshot.get("url", "")).rstrip("/")
+        if actual_url != state["chatgpt_url"]:
             raise ValueError("RPA_FIXED_CHAT_MISMATCH")
         if 'page_alerts' in snapshot and (not isinstance(snapshot['page_alerts'], list)
                 or any(not isinstance(a, str) for a in snapshot['page_alerts'])):
@@ -167,19 +191,19 @@ def probe_status(storage_root: Path, *, max_age_s=120) -> dict:
         alerts = ' '.join(str(a) for a in snapshot.get('page_alerts', [])).casefold()
         if any(word in text or word in alerts for word in ("verify you are human", "验证您是人类", "captcha", "安全验证")):
             result.update(error_code="CHATGPT_VERIFICATION_REQUIRED", message="请在现有 Chrome 固定对话人工完成验证")
-        elif any(word in text or word in alerts for word in ("you've reached", "达到图片生成", "达到图像生成", "达到使用上限", "try again later")):
-            result.update(error_code="CHATGPT_LIMIT_REACHED", message="当前 ChatGPT 页面显示使用限制，未发送提示词")
+        elif any(word in text or word in alerts for word in ("you've reached", "reached your limit", "can't generate any more images", "达到图片生成", "达到图像生成", "达到使用上限", "无法生成更多图片", "try again later")):
+            result.update(error_code="CHATGPT_LIMIT_REACHED", message="当前页面显示使用限制，未发送提示词")
         elif any(str(button.get("text", "")).strip().casefold() in {
                 "登录", "登入", "log in", "sign in", "免费注册", "sign up", "sign up for free"
                 } for button in snapshot.get("buttons", [])) or any(word in alerts for word in ('log in', 'sign in', '登录', '登入', 'sign up', '免费注册')):
             result.update(error_code="CHATGPT_LOGIN_REQUIRED",
-                          message="Chrome 中的 ChatGPT 尚未登录；匿名输入框不能用于固定对话背景生成，未发送提示词")
+                          message="Chrome 中的目标账号尚未登录；匿名输入框不能用于固定对话背景生成，未发送提示词")
         elif 'page_alerts' not in snapshot:
             result.update(error_code='CHATGPT_PROBE_RECHECK_REQUIRED', message='旧探针缺少页面安全提示证据；请一键重新检查，未发送提示词')
         elif any(word in alerts for word in ('something went wrong', 'failed to load', '加载失败', '网络错误')):
             result.update(error_code='CHATGPT_PAGE_ERROR', message='固定对话显示加载错误；保留页面，未发送提示词')
         elif not snapshot.get("editors"):
-            result.update(error_code="CHATGPT_LOGIN_OR_EDITOR_REQUIRED", message="固定对话输入框不可用，请检查 ChatGPT 登录或页面加载")
+            result.update(error_code="CHATGPT_LOGIN_OR_EDITOR_REQUIRED", message="固定对话输入框不可用，请检查登录或页面加载")
         elif any(
             str(editor.get("input_text", "")).strip()
             and not re.search(r"(?:按\s*Tab\s*键接受|press\s*tab\s*to\s*accept)\s*$", str(editor.get("input_text", "")).strip(), re.IGNORECASE)
@@ -194,10 +218,11 @@ def probe_status(storage_root: Path, *, max_age_s=120) -> dict:
                           message="固定对话仍在加载临时输入框；请在对话载入后重新检查，未发送提示词")
         elif snapshot['editors'][0].get("disabled"):
             result.update(error_code="CHATGPT_EDITOR_DISABLED", message="固定对话输入框当前不可用；未发送提示词")
-        elif not _confirmed_composer(snapshot['editors'][0]):
+        elif not _confirmed_composer(snapshot['editors'][0], is_gemini=target_is_gemini):
             result.update(error_code='CHATGPT_COMPOSER_UNVERIFIED', message='未识别已验证的固定对话输入框；未发送提示词')
         else:
-            result.update(status="READY", ok=True, draft_present=False, message="现有影刀已领取无付费 probe，固定对话和输入框已真实确认")
+            provider_name = "Gemini" if target_is_gemini else "ChatGPT"
+            result.update(status="READY", ok=True, draft_present=False, message=f"现有影刀已领取无付费 probe，{provider_name} 固定对话和输入框已真实确认")
         return result
     except FileNotFoundError:
         return result
@@ -217,9 +242,9 @@ def fixed_chat_url_from_config(config_path: Path) -> str:
         key, sep, candidate = line.partition(':')
         if sep and key.strip() == 'rpa_chatgpt_url':
             value = candidate.split(' #', 1)[0].strip().strip('"\'').rstrip('/')
-    if not value or not re.fullmatch(r'https://chatgpt\.com/c/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}', value):
+    if not value:
         raise ValueError('RPA_FIXED_CHAT_REQUIRED')
-    return value
+    return normalize_fixed_chat_url(value)
 
 
 def probe_matches_config(storage_root: Path, config_path: Path) -> bool:
@@ -309,6 +334,7 @@ def prepare_probe_for_consumer(storage_root: Path, config_path: Path, consumer_p
 def refresh_probe(storage_root: Path, chatgpt_url: str, consumer_path: Path, *, wait_s=25) -> dict:
     if hashlib.sha256(Path(consumer_path).read_bytes()).hexdigest() != CONSUMER_SHA256:
         raise ValueError("RPA_UNPAID_PROBE_CONSUMER_CHANGED")
+    chatgpt_url = normalize_fixed_chat_url(chatgpt_url)
     output = Path(storage_root).resolve() / "rpa"
     reuse = False
     try:

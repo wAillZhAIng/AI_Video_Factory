@@ -1,6 +1,8 @@
 import copy
 import hashlib
 import json
+import os
+import pickle
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import RLock
@@ -55,10 +57,14 @@ class StateRepository:
         self.mock_account_ids = {row["id"] for row in seed["accounts"]}
         self.lock = RLock()
         self._cache_lock = RLock()
+        self._ui_build_lock = RLock()
         self._write_seq = 0
-        self._raw_state_cache: tuple[tuple[int, int], dict] | None = None
-        self._ui_state_cache: tuple[tuple[int, int], dict] | None = None
+        self._raw_state_cache: tuple[tuple, tuple[dict, dict[str, bytes], dict, dict]] | None = None
+        self._ui_state_cache: tuple[tuple, dict[str, bytes]] | None = None
+        self._sqlite_file: Path | None = None
         self.engine = create_engine(database_url, connect_args={"check_same_thread": False, "timeout": 30} if database_url.startswith("sqlite:") else {})
+        if self.engine.dialect.name == "sqlite" and self.engine.url.database and self.engine.url.database != ":memory:":
+            self._sqlite_file = Path(self.engine.url.database)
 
         @event.listens_for(self.engine, "connect")
         def enable_foreign_keys(connection, _):
@@ -152,11 +158,162 @@ class StateRepository:
             state[key] = rows
         row = session.get(m.FactorySettings, "settings")
         state["settings"] = SettingsView.model_validate({field: getattr(row, field) for field in SettingsView.model_fields}).model_dump(mode="json")
-        return FactoryState.model_validate(state).model_dump(mode="json")
+        return state
 
-    def _cache_token(self, session: Session) -> tuple[int, int] | None:
+    @staticmethod
+    def _sort_collection_rows(key: str, rows: list[dict]) -> list[dict]:
+        model = COLLECTIONS[key][0]
+        if hasattr(model, "created_at"):
+            return sorted(rows, key=lambda r: ((r.get("created_at") or "").replace("Z", "+00:00"), r.get("id") or ""))
+        return sorted(rows, key=lambda r: r.get("id") or "")
+
+    @classmethod
+    def _normalize_state_order(cls, state: dict) -> dict:
+        ordered = {key: cls._sort_collection_rows(key, state[key]) for key in COLLECTIONS}
+        ordered["settings"] = state["settings"]
+        return ordered
+
+    @staticmethod
+    def _pack_collection(key: str, value, task_fm: dict[str, list], qa_fm: dict[str, list]) -> bytes:
+        detached: list[tuple[dict, list]] = []
+        try:
+            if key == "tasks":
+                task_fm.clear()
+                for task in value:
+                    metrics = (
+                        task.get("context", {})
+                        .get("production", {})
+                        .get("results", {})
+                        .get("quality", {})
+                        .get("metrics")
+                    )
+                    if isinstance(metrics, dict) and "frame_metrics" in metrics:
+                        fm = metrics.pop("frame_metrics")
+                        task_fm[task["id"]] = fm
+                        detached.append((metrics, fm))
+            elif key == "quality_assessments":
+                qa_fm.clear()
+                for qa in value:
+                    metrics = qa.get("metrics")
+                    if isinstance(metrics, dict) and "frame_metrics" in metrics:
+                        fm = metrics.pop("frame_metrics")
+                        qa_fm[qa["id"]] = fm
+                        detached.append((metrics, fm))
+            return pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL)
+        finally:
+            for metrics, fm in detached:
+                metrics["frame_metrics"] = fm
+
+    @classmethod
+    def _pack_state(cls, state: dict, *, prev_packed: tuple[dict, dict[str, bytes], dict, dict] | None = None,
+                    dirty_keys: set[str] | None = None) -> tuple[dict, dict[str, bytes], dict, dict]:
+        """Serialize each collection independently, reusing unchanged blobs from ``prev_packed``."""
+        if prev_packed is not None and dirty_keys is not None:
+            blobs = dict(prev_packed[1])
+            task_fm = dict(prev_packed[2])
+            qa_fm = dict(prev_packed[3])
+            keys_to_pack = dirty_keys
+        else:
+            blobs = {}
+            task_fm = {}
+            qa_fm = {}
+            keys_to_pack = set(state.keys())
+        for key in keys_to_pack:
+            blobs[key] = cls._pack_collection(key, state[key], task_fm, qa_fm)
+        return (state, blobs, task_fm, qa_fm)
+
+    @staticmethod
+    def _unpack_state(packed: tuple[dict, dict[str, bytes], dict, dict]) -> dict:
+        _, blobs, task_fm, qa_fm = packed
+        cloned = {key: pickle.loads(raw) for key, raw in blobs.items()}
+        if task_fm:
+            for task in cloned.get("tasks", ()):
+                fm = task_fm.get(task["id"])
+                if fm is not None:
+                    task["context"]["production"]["results"]["quality"]["metrics"]["frame_metrics"] = fm
+        if qa_fm:
+            for qa in cloned.get("quality_assessments", ()):
+                fm = qa_fm.get(qa["id"])
+                if fm is not None:
+                    qa["metrics"]["frame_metrics"] = fm
+        return cloned
+
+    @staticmethod
+    def _pack_ui_state(state: dict, *, prev_blobs: dict[str, bytes] | None = None,
+                       dirty_keys: set[str] | None = None) -> dict[str, bytes]:
+        if prev_blobs is not None and dirty_keys is not None:
+            blobs = dict(prev_blobs)
+            keys_to_pack = dirty_keys
+        else:
+            blobs = {}
+            keys_to_pack = set(state.keys())
+        for key in keys_to_pack:
+            blobs[key] = pickle.dumps(state[key], protocol=pickle.HIGHEST_PROTOCOL)
+        return blobs
+
+    @staticmethod
+    def _unpack_ui_state(blobs: dict[str, bytes]) -> dict:
+        return {key: pickle.loads(raw) for key, raw in blobs.items()}
+
+    @staticmethod
+    def _validate_state_incremental(state: dict, before: dict) -> tuple[dict, set[str]]:
+        """Validate only rows that changed relative to already-validated ``before``."""
+        expected_keys = set(COLLECTIONS.keys()) | {"settings"}
+        if not isinstance(state, dict) or set(state.keys()) != expected_keys:
+            return FactoryState.model_validate(state).model_dump(mode="json"), expected_keys
+        checked: dict = {}
+        dirty_keys: set[str] = set()
+        for key, (_, schema) in COLLECTIONS.items():
+            rows = state[key]
+            if not isinstance(rows, list):
+                return FactoryState.model_validate(state).model_dump(mode="json"), expected_keys
+            prev_rows = before.get(key, ())
+            prev_map = {row["id"]: row for row in prev_rows}
+            validated = []
+            collection_dirty = len(rows) != len(prev_rows)
+            for idx, row in enumerate(rows):
+                if isinstance(row, dict):
+                    rid = row.get("id")
+                    prev_row = prev_map.get(rid)
+                    if prev_row is not None and row == prev_row:
+                        validated.append(prev_row)
+                        if not collection_dirty and prev_rows[idx]["id"] != rid:
+                            collection_dirty = True
+                        continue
+                collection_dirty = True
+                validated.append(schema.model_validate(row).model_dump(mode="json"))
+            checked[key] = validated
+            if collection_dirty:
+                dirty_keys.add(key)
+        if isinstance(state["settings"], dict) and state["settings"] == before.get("settings"):
+            checked["settings"] = before["settings"]
+        else:
+            checked["settings"] = SettingsView.model_validate(state["settings"]).model_dump(mode="json")
+            dirty_keys.add("settings")
+        return checked, dirty_keys
+
+    def _sqlite_file_signature(self) -> tuple[int, int, int, int] | None:
+        if self._sqlite_file is None:
+            return None
+        try:
+            db_st = os.stat(self._sqlite_file)
+            db_sig = (db_st.st_mtime_ns, db_st.st_size)
+        except OSError:
+            db_sig = (0, 0)
+        try:
+            wal_st = os.stat(str(self._sqlite_file) + "-wal")
+            wal_sig = (wal_st.st_mtime_ns, wal_st.st_size)
+        except OSError:
+            wal_sig = (0, 0)
+        return (*db_sig, *wal_sig)
+
+    def _cache_token(self, session: Session) -> tuple | None:
         if self.engine.dialect.name != "sqlite":
             return None
+        file_sig = self._sqlite_file_signature()
+        if file_sig is not None:
+            with self._cache_lock:
+                return (file_sig, self._write_seq)
         row = session.connection().exec_driver_sql("PRAGMA data_version").fetchone()
         data_version = int(row[0]) if row else 0
         with self._cache_lock:
@@ -167,21 +324,25 @@ class StateRepository:
             token = self._cache_token(session)
             if token is not None:
                 with self._cache_lock:
-                    if self._raw_state_cache is not None and self._raw_state_cache[0] == token:
-                        cached = copy.deepcopy(self._raw_state_cache[1])
-                        return self._production_state(cached) if scope == "production" and self.app_mode == "integration" else cached
+                    packed = self._raw_state_cache[1] if (self._raw_state_cache is not None and self._raw_state_cache[0] == token) else None
+                if packed is not None:
+                    cached = self._unpack_state(packed)
+                    return self._production_state(cached) if scope == "production" and self.app_mode == "integration" else cached
         with self.lock, Session(self.engine) as session:
             token = self._cache_token(session)
             if token is not None:
                 with self._cache_lock:
-                    if self._raw_state_cache is not None and self._raw_state_cache[0] == token:
-                        cached = copy.deepcopy(self._raw_state_cache[1])
-                        return self._production_state(cached) if scope == "production" and self.app_mode == "integration" else cached
+                    packed = self._raw_state_cache[1] if (self._raw_state_cache is not None and self._raw_state_cache[0] == token) else None
+                if packed is not None:
+                    cached = self._unpack_state(packed)
+                    return self._production_state(cached) if scope == "production" and self.app_mode == "integration" else cached
             state = self._read(session)
             if token is not None:
+                packed = self._pack_state(state)
                 with self._cache_lock:
                     if self._write_seq == token[1]:
-                        self._raw_state_cache = (token, copy.deepcopy(state))
+                        self._raw_state_cache = (token, packed)
+                state = self._unpack_state(packed)
         return self._production_state(state) if scope == "production" and self.app_mode == "integration" else state
 
     def read_production_ui_state(self) -> dict:
@@ -198,55 +359,68 @@ class StateRepository:
             token = self._cache_token(session)
             if token is not None:
                 with self._cache_lock:
-                    if self._ui_state_cache is not None and self._ui_state_cache[0] == token:
-                        return copy.deepcopy(self._ui_state_cache[1])
-        # The production UI no longer projects or truncates retired Factory
-        # cutout telemetry.  The only current foreground receipt belongs to
-        # the embedded Jianying queue and is represented by normal person
-        # asset/run records.  Keep this SQL projection strictly for the
-        # potentially large quality-frame metrics that remain relevant.
-        task_context = type_coerce(
-            func.json_remove(m.Task.context, "$.production.results.quality.metrics.frame_metrics"),
-            m.Task.context.type,
-        ).label("context")
-        projected = {
-            ("tasks", "context"): task_context,
-            ("quality_assessments", "metrics"): type_coerce(func.json_remove(
-                m.QualityAssessment.metrics, "$.frame_metrics"), m.QualityAssessment.metrics.type).label("metrics"),
-        }
-        state = {}
-        with Session(self.engine) as session:
-            # Explicit BEGIN gives all collections the same SQLite read snapshot,
-            # including on Python versions using legacy sqlite transaction mode.
-            session.connection().exec_driver_sql("BEGIN")
-            token = self._cache_token(session)
-            for key, (model, schema) in COLLECTIONS.items():
-                # Schema validators reconstruct the model's legacy/error aliases;
-                # Python @property descriptors are not selectable SQL columns.
-                fields = [name for name in schema.model_fields if name in model.__table__.columns]
-                columns = [projected.get((key, name), getattr(model, name)) for name in fields]
-                order = (model.created_at, model.id) if hasattr(model, "created_at") else (model.id,)
-                rows = []
-                for row in session.execute(select(*columns).order_by(*order)).mappings():
-                    values = {name: iso(value) for name, value in row.items()}
-                    if key == "accounts":
-                        values["product_ids"] = list(session.scalars(select(m.AccountProduct.product_id).where(
-                            m.AccountProduct.account_id == row["id"])))
-                    if key in ("publishing", "collector"):
-                        values["product_id"] = values.get("product_id") or ""
-                    if key == "publishing":
-                        values["account_id"] = values.get("account_id") or ""
-                    rows.append(schema.model_validate(values).model_dump(mode="json"))
-                state[key] = rows
-            row = session.get(m.FactorySettings, "settings")
-            state["settings"] = SettingsView.model_validate({field: getattr(row, field)
-                for field in SettingsView.model_fields}).model_dump(mode="json")
-        result = self._production_state(FactoryState.model_validate(state).model_dump(mode="json"))
-        if token is not None:
-            with self._cache_lock:
-                if self._write_seq == token[1]:
-                    self._ui_state_cache = (token, copy.deepcopy(result))
-        return result
+                    blobs = self._ui_state_cache[1] if (self._ui_state_cache is not None and self._ui_state_cache[0] == token) else None
+                if blobs is not None:
+                    return self._unpack_ui_state(blobs)
+        # Single-flight UI state build: concurrent frontend requests share one
+        # SQLite scan instead of stampeding the GIL, while staying independent
+        # of ``self.lock`` so writers never block UI reads.
+        with self._ui_build_lock:
+            with Session(self.engine) as session:
+                token = self._cache_token(session)
+                if token is not None:
+                    with self._cache_lock:
+                        blobs = self._ui_state_cache[1] if (self._ui_state_cache is not None and self._ui_state_cache[0] == token) else None
+                    if blobs is not None:
+                        return self._unpack_ui_state(blobs)
+            # The production UI no longer projects or truncates retired Factory
+            # cutout telemetry.  The only current foreground receipt belongs to
+            # the embedded Jianying queue and is represented by normal person
+            # asset/run records.  Keep this SQL projection strictly for the
+            # potentially large quality-frame metrics that remain relevant.
+            task_context = type_coerce(
+                func.json_remove(m.Task.context, "$.production.results.quality.metrics.frame_metrics"),
+                m.Task.context.type,
+            ).label("context")
+            projected = {
+                ("tasks", "context"): task_context,
+                ("quality_assessments", "metrics"): type_coerce(func.json_remove(
+                    m.QualityAssessment.metrics, "$.frame_metrics"), m.QualityAssessment.metrics.type).label("metrics"),
+            }
+            state = {}
+            with Session(self.engine) as session:
+                # Explicit BEGIN gives all collections the same SQLite read snapshot,
+                # including on Python versions using legacy sqlite transaction mode.
+                session.connection().exec_driver_sql("BEGIN")
+                token = self._cache_token(session)
+                for key, (model, schema) in COLLECTIONS.items():
+                    # Schema validators reconstruct the model's legacy/error aliases;
+                    # Python @property descriptors are not selectable SQL columns.
+                    fields = [name for name in schema.model_fields if name in model.__table__.columns]
+                    columns = [projected.get((key, name), getattr(model, name)) for name in fields]
+                    order = (model.created_at, model.id) if hasattr(model, "created_at") else (model.id,)
+                    rows = []
+                    for row in session.execute(select(*columns).order_by(*order)).mappings():
+                        values = {name: iso(value) for name, value in row.items()}
+                        if key == "accounts":
+                            values["product_ids"] = list(session.scalars(select(m.AccountProduct.product_id).where(
+                                m.AccountProduct.account_id == row["id"])))
+                        if key in ("publishing", "collector"):
+                            values["product_id"] = values.get("product_id") or ""
+                        if key == "publishing":
+                            values["account_id"] = values.get("account_id") or ""
+                        rows.append(schema.model_validate(values).model_dump(mode="json"))
+                    state[key] = rows
+                row = session.get(m.FactorySettings, "settings")
+                state["settings"] = SettingsView.model_validate({field: getattr(row, field)
+                    for field in SettingsView.model_fields}).model_dump(mode="json")
+            result = self._production_state(state)
+            if token is not None:
+                blobs = self._pack_ui_state(result)
+                with self._cache_lock:
+                    if self._write_seq == token[1]:
+                        self._ui_state_cache = (token, blobs)
+            return result
 
     @staticmethod
     def _read_rows(session, key, statement):
@@ -587,17 +761,38 @@ class StateRepository:
                 session.connection().exec_driver_sql("BEGIN IMMEDIATE")
             else:
                 session.execute(select(m.FactorySettings.id).where(m.FactorySettings.id == "settings").with_for_update())
-            state = self._read(session)
-            before = copy.deepcopy(state)
+            token = self._cache_token(session)
+            packed = None
+            if token is not None:
+                with self._cache_lock:
+                    if self._raw_state_cache is not None and self._raw_state_cache[0] == token:
+                        packed = self._raw_state_cache[1]
+            if packed is not None:
+                before = packed[0]
+                state = self._unpack_state(packed)
+            else:
+                before = self._read(session)
+                packed = self._pack_state(before)
+                state = self._unpack_state(packed)
             result = change(state)
             protected, batches = ensure_unchanged(before, state)
-            checked = FactoryState.model_validate(state).model_dump(mode="json")
+            checked, dirty_keys = self._validate_state_incremental(state, before)
             ensure_unchanged(before, checked)
             if asset_links and any(row["id"] in asset_links and row["task_id"] in protected for row in before["assets"]):
                 raise ValueError("HISTORY_RETIRED: immutable asset links")
             session.info.update(history_retired_tasks=protected, history_retired_batches=batches)
-            self._write(checked, session, asset_links)
+            self._write(checked, session, asset_links, previous=before)
             session.commit()
+            new_token = self._cache_token(session)
+            if new_token is not None and not ("prompts" in dirty_keys and any(p.get("created_at") is None for p in checked["prompts"])):
+                ordered = dict(checked)
+                for key in dirty_keys:
+                    if key in COLLECTIONS:
+                        ordered[key] = self._sort_collection_rows(key, checked[key])
+                new_packed = self._pack_state(ordered, prev_packed=packed, dirty_keys=dirty_keys)
+                with self._cache_lock:
+                    if self._write_seq == new_token[1]:
+                        self._raw_state_cache = (new_token, new_packed)
             return result
 
     def update_processing_run_event(self, task_id: str, run_id: str, values: dict, *, log_message: str | None = None,
@@ -609,6 +804,15 @@ class StateRepository:
         with self.lock, Session(self.engine) as session:
             if self.engine.dialect.name == "sqlite":
                 session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            pre_token = self._cache_token(session)
+            prev_raw_packed = None
+            prev_ui_bytes = None
+            if pre_token is not None:
+                with self._cache_lock:
+                    if self._raw_state_cache is not None and self._raw_state_cache[0] == pre_token:
+                        prev_raw_packed = self._raw_state_cache[1]
+                    if self._ui_state_cache is not None and self._ui_state_cache[0] == pre_token:
+                        prev_ui_bytes = self._ui_state_cache[1]
             self._require_history_execution(session, task_id)
             row = session.get(m.ProcessingRun, run_id)
             if row is None:
@@ -623,6 +827,7 @@ class StateRepository:
             checked = RunView.model_validate(current).model_dump(mode="json")
             fields = set(values) | ({"logs"} if log_message is not None else set())
             task_values = {}
+            checked_task = None
             if task_progress is not None or live_metrics is not None:
                 task = session.get(m.Task, task_id)
                 if task is None:
@@ -640,6 +845,39 @@ class StateRepository:
             if task_values:
                 self._upsert(session, m.Task, {"id": task_id, **task_values})
             session.commit()
+            post_token = self._cache_token(session)
+            if post_token is not None:
+                if prev_raw_packed is not None:
+                    old_state = prev_raw_packed[0]
+                    patched = dict(old_state)
+                    dirty = {"runs"}
+                    patched["runs"] = [checked if r["id"] == run_id else r for r in old_state["runs"]]
+                    if checked_task is not None:
+                        patched["tasks"] = [checked_task if t["id"] == task_id else t for t in old_state["tasks"]]
+                        dirty.add("tasks")
+                    new_packed = self._pack_state(patched, prev_packed=prev_raw_packed, dirty_keys=dirty)
+                    with self._cache_lock:
+                        if self._write_seq == post_token[1]:
+                            self._raw_state_cache = (post_token, new_packed)
+                if prev_ui_bytes is not None:
+                    ui_dirty = {"runs"}
+                    ui_runs = [checked if r["id"] == run_id else r for r in pickle.loads(prev_ui_bytes["runs"])]
+                    ui_patch = {"runs": ui_runs}
+                    if task_values:
+                        ui_tasks = pickle.loads(prev_ui_bytes["tasks"])
+                        for ui_task in ui_tasks:
+                            if ui_task["id"] == task_id:
+                                if task_progress is not None:
+                                    ui_task["progress"] = checked_task["progress"]
+                                if live_metrics is not None:
+                                    ui_task["context"] = {**ui_task.get("context", {}), "live_metrics": checked_task["context"]["live_metrics"]}
+                                break
+                        ui_patch["tasks"] = ui_tasks
+                        ui_dirty.add("tasks")
+                    new_ui_blobs = self._pack_ui_state(ui_patch, prev_blobs=prev_ui_bytes, dirty_keys=ui_dirty)
+                    with self._cache_lock:
+                        if self._write_seq == post_token[1]:
+                            self._ui_state_cache = (post_token, new_ui_blobs)
 
     def reset(self) -> None:
         with self.lock, Session(self.engine) as session:
@@ -656,7 +894,8 @@ class StateRepository:
             self._write(self.seed(), session)
             session.commit()
 
-    def _write(self, state: dict, session: Session, asset_links: dict | None = None) -> None:
+    def _write(self, state: dict, session: Session, asset_links: dict | None = None,
+               *, previous: dict | None = None) -> None:
         # Asset registration also invokes this full-state writer directly.
         if "history_retired_tasks" not in session.info and session.get(m.FactorySettings, "settings") is not None:
             protected, batches = ensure_unchanged(self._read(session), state)
@@ -673,39 +912,110 @@ class StateRepository:
                    for task in state["tasks"]):
                 raise ValueError("HISTORY_RETIRED: retained source video reference")
         session.info["history_retired_sources"] = protected_sources
-        self._upsert(session, m.User, {"id": "user-local", "name": "本地用户"})
-        countries = {item["country"] for key in ("tasks", "products", "accounts", "collector") for item in state[key]}
+        prev_by_key: dict[str, dict[str, dict]] = {}
+        if previous is not None:
+            for col_key in ("projects", "products", "tasks", "stages", "assets", "prompts",
+                            "reviews", "runs", "errors", "audits", "accounts", "publishing",
+                            "collector", "legacy_bindings", "batches", "quality_assessments",
+                            "collection_identities"):
+                prev_by_key[col_key] = {row["id"]: row for row in previous.get(col_key, [])}
+
+        def changed_rows(col_key: str) -> list[dict]:
+            rows = state.get(col_key, [])
+            if previous is None:
+                return rows
+            prev_map = prev_by_key[col_key]
+            return [row for row in rows if prev_map.get(row["id"]) != row]
+
+        if previous is None:
+            self._upsert(session, m.User, {"id": "user-local", "name": "本地用户"})
+        changed_tasks = changed_rows("tasks")
+        changed_products = changed_rows("products")
+        changed_accounts = changed_rows("accounts")
+        changed_collector = changed_rows("collector")
+        changed_assets = changed_rows("assets")
+        prev_countries = (
+            {item["country"] for key in ("tasks", "products", "accounts", "collector") for item in previous.get(key, [])}
+            if previous is not None else set()
+        )
+        countries = {
+            item["country"]
+            for items in (changed_tasks, changed_products, changed_accounts, changed_collector)
+            for item in items
+            if item["country"] not in prev_countries
+        }
+        if previous is None:
+            countries = {item["country"] for key in ("tasks", "products", "accounts", "collector") for item in state[key]}
         for country in countries:
             self._upsert(session, m.Country, {"id": context_id("country", country), "name": country})
-        session.flush()
-        for project in state["projects"]:
+        if countries:
+            session.flush()
+        changed_projects = changed_rows("projects")
+        for project in changed_projects:
             self._upsert(session, m.Project, {**project, "user_id": "user-local"})
-        for product in state["products"]:
+        for product in changed_products:
             self._upsert(session, m.Product, {**product, "country_id": context_id("country", product["country"])})
-        session.flush()
-        for item in state["tasks"] + state["collector"]:
+        if changed_projects or changed_products:
+            session.flush()
+        prev_keywords = (
+            {(item["country"], item["keyword"], item["product_id"])
+             for item in previous.get("tasks", []) + previous.get("collector", [])}
+            if previous is not None else set()
+        )
+        keyword_items = []
+        seen_kw = set()
+        for item in changed_tasks + changed_collector:
+            kw_key = (item["country"], item["keyword"], item["product_id"])
+            if kw_key not in prev_keywords and kw_key not in seen_kw:
+                seen_kw.add(kw_key)
+                keyword_items.append(item)
+        if previous is None:
+            keyword_items = state["tasks"] + state["collector"]
+        for item in keyword_items:
             self._upsert(session, m.Keyword, {
                 "id": context_id("keyword", item["country"] + "|" + item["keyword"] + "|" + item["product_id"]),
                 "country_id": context_id("country", item["country"]),
                 "product_id": item["product_id"] or None, "text": item["keyword"],
             })
-        session.flush()
-        for task in state["tasks"]:
+        if keyword_items:
+            session.flush()
+        for task in changed_tasks:
             self._upsert(session, m.Task, {
                 **task, "source_video_id": None,
                 "country_id": context_id("country", task["country"]),
                 "keyword_id": context_id("keyword", task["country"] + "|" + task["keyword"] + "|" + task["product_id"]),
             })
-        session.flush()
-        for task in state["tasks"]:
+        if changed_tasks:
+            session.flush()
+        # Pre-index latest source asset and collector rule per task in O(N).
+        latest_source_by_task: dict[str, dict] = {}
+        for asset in state["assets"]:
+            if asset["type"] == "source":
+                latest_source_by_task[asset["task_id"]] = asset
+        rule_by_task: dict[str, dict] = {}
+        for rule in state["collector"]:
+            tid = rule.get("last_task_id")
+            if tid and tid not in rule_by_task:
+                rule_by_task[tid] = rule
+        asset_link_tasks = {latest_source_by_task[tid]["task_id"] for tid in latest_source_by_task
+                            if latest_source_by_task[tid]["id"] in (asset_links or {})}
+        dirty_source_tasks = (
+            {row["id"] for row in changed_tasks}
+            | {row["task_id"] for row in changed_assets if row["type"] == "source"}
+            | {row["last_task_id"] for row in changed_collector if row.get("last_task_id")}
+            | asset_link_tasks
+        )
+        source_tasks = state["tasks"] if previous is None else [t for t in state["tasks"] if t["id"] in dirty_source_tasks]
+        touched_source_videos = False
+        for task in source_tasks:
             if task["id"] in session.info.get("history_retired_tasks", set()):
                 continue
-            source = next((a for a in reversed(state["assets"]) if a["task_id"] == task["id"] and a["type"] == "source"), None)
+            source = latest_source_by_task.get(task["id"])
             if source and task["source_video_id"]:
-                rule = next((r for r in state["collector"] if r.get("last_task_id") == task["id"]), {})
+                rule = rule_by_task.get(task["id"], {})
                 link = (asset_links or {}).get(source["id"], {})
-                previous = session.get(m.SourceVideo, task["source_video_id"])
-                previous_values = record(previous) if previous else {}
+                previous_row = session.get(m.SourceVideo, task["source_video_id"])
+                previous_values = record(previous_row) if previous_row else {}
                 source_fields = ("external_path", "sha256", "size", "mime_type", "source_system", "legacy_video_id", "legacy_context_id", "legacy_reference", "probe_metadata", "source_url")
                 registry = {key: source[key] for key in source_fields if source.get(key) is not None and (source.get(key) != {} or not previous_values.get(key))}
                 self._upsert(session, m.SourceVideo, {
@@ -713,54 +1023,80 @@ class StateRepository:
                     "id": task["source_video_id"], "task_id": task["id"],
                     "original_filename": source["name"],
                     **{key: source[key] for key in ("fps", "width", "height", "duration", "codec")},
-                    "views": previous.views if previous else link.get("views", rule.get("views", 0)),
-                    "likes": previous.likes if previous else link.get("likes", rule.get("likes", 0)),
+                    "views": previous_row.views if previous_row else link.get("views", rule.get("views", 0)),
+                    "likes": previous_row.likes if previous_row else link.get("likes", rule.get("likes", 0)),
                     **registry, **link.get("source", {}),
                     **link.get("analysis", {}),
                 })
-        session.flush()
-        for task in state["tasks"]:
+                touched_source_videos = True
+        if touched_source_videos:
+            session.flush()
+        for task in source_tasks:
             if task["id"] in session.info.get("history_retired_tasks", set()):
                 continue
             if task["source_video_id"]:
                 session.get(m.Task, task["id"]).source_video_id = task["source_video_id"]
         for key in ("stages", "assets", "prompts", "reviews", "runs", "errors", "audits"):
             model = COLLECTIONS[key][0]
-            for item in state[key]:
+            rows = changed_rows(key)
+            for item in rows:
                 values = item.copy()
                 if key == "prompts" and values.get("created_at") is None:
                     values.pop("created_at", None)
                 self._upsert(session, model, values)
-            session.flush()
-        for item in state["accounts"]:
+            if rows:
+                session.flush()
+        for item in changed_accounts:
             self._upsert(session, m.PublishingAccount, {**item, "country_id": context_id("country", item["country"])})
-        session.flush()
-        session.execute(delete(m.AccountProduct))
-        for account in state["accounts"]:
-            for product_id in account["product_ids"]:
-                session.add(m.AccountProduct(account_id=account["id"], product_id=product_id))
-        for item in state["publishing"]:
+        if changed_accounts:
+            session.flush()
+        if previous is None or changed_accounts or len(state["accounts"]) != len(previous.get("accounts", [])):
+            session.execute(delete(m.AccountProduct))
+            for account in state["accounts"]:
+                for product_id in account["product_ids"]:
+                    session.add(m.AccountProduct(account_id=account["id"], product_id=product_id))
+        for item in changed_rows("publishing"):
             self._upsert(session, m.PublishingTask, {**item, "account_id": item["account_id"] or None})
-        for item in state["collector"]:
+        for item in changed_collector:
             self._upsert(session, m.CollectorRule, {
                 **item, "product_id": item["product_id"] or None,
                 "country_id": context_id("country", item["country"]),
                 "keyword_id": context_id("keyword", item["country"] + "|" + item["keyword"] + "|" + item["product_id"]),
             })
-        session.flush()
-        for item in state.get("legacy_bindings", []):
+        if changed_collector:
+            session.flush()
+        for item in changed_rows("legacy_bindings"):
             self._upsert(session, m.LegacyBinding, item)
         for key in ("batches", "quality_assessments", "collection_identities"):
-            for item in state[key]:
+            for item in changed_rows(key):
                 self._upsert(session, COLLECTIONS[key][0], item)
-        rule_ids = [item["id"] for item in state["collector"]]
-        session.execute(delete(m.CollectorRule).where(m.CollectorRule.id.not_in(rule_ids)))
-        self._upsert(session, m.FactorySettings, {"id": "settings", **state["settings"]})
+        if previous is None:
+            rule_ids = [item["id"] for item in state["collector"]]
+            session.execute(delete(m.CollectorRule).where(m.CollectorRule.id.not_in(rule_ids)))
+        else:
+            cur_rule_ids = {item["id"] for item in state["collector"]}
+            prev_rule_ids = set(prev_by_key["collector"].keys())
+            if prev_rule_ids - cur_rule_ids:
+                session.execute(delete(m.CollectorRule).where(m.CollectorRule.id.not_in(list(cur_rule_ids))))
+        if previous is None or state["settings"] != previous.get("settings"):
+            self._upsert(session, m.FactorySettings, {"id": "settings", **state["settings"]})
         session.flush()
-        self._asset_details(state, session, asset_links or {})
+        dirty_detail_tasks = None
+        if previous is not None:
+            dirty_detail_tasks = (
+                {row["id"] for row in changed_tasks}
+                | {row["task_id"] for row in changed_assets}
+                | {row["task_id"] for row in changed_rows("prompts")}
+                | {row["task_id"] for row in changed_rows("reviews")}
+                | {a["task_id"] for a in state["assets"] if a["id"] in (asset_links or {})}
+            )
+        self._asset_details(state, session, asset_links or {}, only_task_ids=dirty_detail_tasks)
 
-    def _asset_details(self, state: dict, session: Session, asset_links: dict) -> None:
+    def _asset_details(self, state: dict, session: Session, asset_links: dict,
+                       *, only_task_ids: set[str] | None = None) -> None:
         for task in state["tasks"]:
+            if only_task_ids is not None and task["id"] not in only_task_ids:
+                continue
             if task["id"] in session.info.get("history_retired_tasks", set()):
                 continue
             if task.get("execution_mode", "mock") != "mock":
@@ -873,7 +1209,19 @@ class StateRepository:
     def register_real_asset(self, asset: dict, task: dict) -> dict:
         with self.lock, Session(self.engine) as session:
             self._require_history_execution(session, asset["task_id"])
-            state = self._read(session)
+            token = self._cache_token(session)
+            packed = None
+            if token is not None:
+                with self._cache_lock:
+                    if self._raw_state_cache is not None and self._raw_state_cache[0] == token:
+                        packed = self._raw_state_cache[1]
+            if packed is not None:
+                before = packed[0]
+                state = self._unpack_state(packed)
+            else:
+                before = self._read(session)
+                packed = self._pack_state(before)
+                state = self._unpack_state(packed)
             reference = asset["legacy_reference"]
             previous = next((item for item in state["assets"] if item["task_id"] == asset["task_id"] and item["type"] == asset["type"]
                 and item.get("sha256") == asset["sha256"] and all(item.get("legacy_reference", {}).get(key) == reference.get(key)
@@ -882,9 +1230,20 @@ class StateRepository:
                 return previous
             reference["version"] = self.next_asset_version(asset["task_id"], asset["type"])
             state["assets"].append(asset)
-            self._write(FactoryState.model_validate(state).model_dump(mode="json"), session)
+            checked, dirty_keys = self._validate_state_incremental(state, before)
+            self._write(checked, session, previous=before)
             self._register_real_asset_links(session, asset, task)
             session.commit()
+            new_token = self._cache_token(session)
+            if new_token is not None:
+                ordered = dict(checked)
+                for key in dirty_keys:
+                    if key in COLLECTIONS:
+                        ordered[key] = self._sort_collection_rows(key, checked[key])
+                new_packed = self._pack_state(ordered, prev_packed=packed, dirty_keys=dirty_keys)
+                with self._cache_lock:
+                    if self._write_seq == new_token[1]:
+                        self._raw_state_cache = (new_token, new_packed)
             return asset
 
     def cutout_details(self, task_id: str) -> list[dict]:

@@ -73,6 +73,42 @@ class ProductionControlEventTests(ReviewFixture, unittest.IsolatedAsyncioTestCas
         self.assertEqual(state["batches"][0]["items"][1]["status"], "WAITING_REVIEW")
         self.assertEqual(sum(row["action"] == "production.resume" for row in state["audits"]), 1)
 
+    async def test_resume_preserves_collection_lane_with_finished_downstream_items(self):
+        def mark(state):
+            state["batches"][0]["summary"] = {"lane": "collector"}
+            state["batches"][0]["items"][1]["stage"] = "cutout"
+        self.repository.mutate(mark)
+        await self.production.control("resume", batch_id="unit-batch")
+        state = self.repository.state()
+        batch = state["batches"][0]
+        self.assertEqual(batch["summary"]["lane"], "collector")
+        self.assertEqual(self.production._batch_lane(state, batch), "collector")
+        self.assertEqual(state["tasks"][1]["status"], "WAITING_REVIEW")
+
+    async def test_resume_collection_while_newer_production_lane_is_running(self):
+        def mark(state):
+            state["batches"][0]["summary"] = {"lane": "collector"}
+            state["batches"].append({"id": "newer-production", "status": "RUNNING", "task_ids": [],
+                "items": [], "active_task_id": None, "summary": {"lane": "production"},
+                "created_at": "2099-01-01T00:00:00+00:00"})
+        self.repository.mutate(mark)
+        await self.production.control("resume", batch_id="unit-batch")
+        state = self.repository.state()
+        self.assertEqual(state["batches"][0]["status"], "RUNNING")
+        self.assertEqual(state["batches"][1]["status"], "RUNNING")
+        self.production.launch.assert_awaited_once_with("unit-batch")
+
+    async def test_stale_same_lane_batch_is_not_resumed(self):
+        def mark(state):
+            state["batches"][0]["summary"] = {"lane": "collector"}
+            state["batches"].append({"id": "newer-collection", "status": "RUNNING", "task_ids": [],
+                "items": [], "active_task_id": None, "summary": {"lane": "collector"},
+                "created_at": "2099-01-01T00:00:00+00:00"})
+        self.repository.mutate(mark)
+        with self.assertRaises(HTTPException):
+            await self.production.control("resume", batch_id="unit-batch")
+        self.production.launch.assert_not_awaited()
+
     def save_collector_authorization_pause(self):
         def enter_collector(state):
             state["tasks"][0]["status"] = "CREATED"

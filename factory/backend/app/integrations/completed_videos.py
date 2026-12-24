@@ -65,13 +65,17 @@ def verified_composition_manifest(storage, task, source, person, background, com
         "background_sha256": background["sha256"],
         "output_sha256": composition["sha256"],
     }
+    reconstructed = bool(manifest.get("timeline_reconstructed"))
+    out_frame_count = manifest.get("output_media", {}).get("frame_count")
+    frames_ok = (manifest.get("source_media", {}).get("frame_count") == frame_count
+                 and (bool(out_frame_count and out_frame_count > 0) if reconstructed else out_frame_count == frame_count))
     if (not frame_count or reference.get("source_sha256") != source["sha256"]
             or person.get("source_system") == "VideoFusionStudio" and
                reference.get("videofusion_handoff", {}).get("bound_source_sha256") != source["sha256"]
             or manifest.get("full_decode_verified") is not True
             or manifest.get("execution_scope", "PRODUCTION") != "PRODUCTION"
             or any(manifest.get(key) != value for key, value in expected.items())
-            or any(manifest.get(key, {}).get("frame_count") != frame_count for key in ("source_media", "output_media"))):
+            or not frames_ok):
         raise ValueError("COMPOSITION_MANIFEST_EVIDENCE_MISMATCH")
     return hashlib.sha256(data).hexdigest()
 

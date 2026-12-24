@@ -170,7 +170,17 @@ def _validate_response(payload: dict, options: dict) -> tuple[dict, list[dict]]:
         content = content.strip()
         if content.startswith("```"):
             content = content.split("\n", 1)[1].rsplit("```", 1)[0]
-        data = json.loads(content)
+        try:
+            data = json.loads(content)
+        except json.JSONDecodeError:
+            # Reasoning-capable models (e.g. gemini-4-hydrogen on nblol.cc) may prepend
+            # plain-text thinking summaries before the JSON object even when
+            # response_format=json_object is set. Extract the outermost JSON object.
+            start = content.find("{")
+            end = content.rfind("}")
+            if start < 0 or end < start:
+                raise
+            data = json.loads(content[start : end + 1])
         observations = data["observations"]
         if not isinstance(observations, dict) or any(
             not isinstance(observations.get(key), str) or not observations[key].strip()
@@ -251,6 +261,69 @@ def _prompt_response_without_key(value, api_key):
     return value
 
 
+def _is_nblol_endpoint(endpoint: str) -> bool:
+    host = (urlsplit(endpoint).hostname or "").casefold()
+    return host == "nblol.cc" or host.endswith(".nblol.cc")
+
+
+def _parse_sse_completion(raw_text: str) -> dict:
+    parts: list[str] = []
+    completion_id: str | None = None
+    model: str | None = None
+    finish_reason: str | None = None
+    usage: dict = {}
+    for line in raw_text.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("data:"):
+            continue
+        data_text = stripped[5:].strip()
+        if not data_text or data_text == "[DONE]":
+            continue
+        try:
+            chunk = json.loads(data_text)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(chunk, dict):
+            continue
+        if isinstance(chunk.get("id"), str) and not completion_id:
+            completion_id = chunk["id"]
+        if isinstance(chunk.get("model"), str) and not model:
+            model = chunk["model"]
+        if isinstance(chunk.get("usage"), dict):
+            usage = chunk["usage"]
+        choices = chunk.get("choices")
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            choice = choices[0]
+            if choice.get("finish_reason") is not None:
+                finish_reason = choice.get("finish_reason")
+            delta = choice.get("delta")
+            if isinstance(delta, dict):
+                text = delta.get("content")
+                if isinstance(text, str):
+                    parts.append(text)
+    payload: dict = {
+        "id": completion_id,
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": "".join(parts)},
+            "finish_reason": finish_reason,
+        }],
+    }
+    if usage:
+        payload["usage"] = usage
+    return payload
+
+
+def _read_completion_payload(response) -> dict:
+    raw_text = response.read().decode("utf-8", "replace")
+    headers = getattr(response, "headers", None)
+    content_type = (headers.get("Content-Type") or "") if headers is not None else ""
+    if "text/event-stream" in content_type.casefold() or raw_text.lstrip().startswith("data:"):
+        return _parse_sse_completion(raw_text)
+    return json.loads(raw_text)
+
+
 def _vision_result(entry: dict, directory: Path, identity: dict, references: list[Path], api: tuple,
                    options: dict, api_key: str, retry: bool = False, *, studio_configured: bool = False,
                    cloud_request_window: Callable[[], AbstractContextManager] | None = None) -> dict:
@@ -280,9 +353,18 @@ def _vision_result(entry: dict, directory: Path, identity: dict, references: lis
         if not api_key:
             raise RuntimeError(f"vision_prompt_api_key_missing:{key_env}")
         sheet = _contact_sheet(Path(entry["source_video"]), directory, options["sample_frames"], options["sample_width"])
-        body = json.dumps(_vision_payload(entry, references, sheet, model, options), ensure_ascii=False).encode("utf-8")
-        request = urllib.request.Request(endpoint, data=body, method="POST",
-                                         headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"})
+        payload_dict = _vision_payload(entry, references, sheet, model, options)
+        if _is_nblol_endpoint(endpoint):
+            payload_dict["stream"] = True
+        body = json.dumps(payload_dict, ensure_ascii=False).encode("utf-8")
+        request = urllib.request.Request(
+            endpoint, data=body, method="POST",
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+                "User-Agent": "VideoAutomationStudio/1.0",
+            },
+        )
         state = {"identity": identity, "status": "request_may_have_been_sent", "attempt": attempt,
                  "created_at": int(time.time()), "endpoint": endpoint, "model": model,
                  "contact_sheet": str(sheet), "contact_sheet_sha256": file_hash(sheet), "reference_count": len(references)}
@@ -295,7 +377,7 @@ def _vision_result(entry: dict, directory: Path, identity: dict, references: lis
                 opener = (urllib.request.build_opener(_NoPromptRedirect()).open if studio_configured
                           else urllib.request.urlopen)
                 with opener(request, timeout=None if studio_configured else timeout) as response:
-                    response_payload = json.load(response)
+                    response_payload = _read_completion_payload(response)
             if studio_configured:
                 response_payload = _prompt_response_without_key(response_payload, api_key)
             save_json(response_path, {"identity": identity, "response": response_payload})

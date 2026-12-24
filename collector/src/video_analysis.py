@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import hashlib
 import urllib.error
 import urllib.request
@@ -285,7 +286,90 @@ def _image_data_url(path: Path) -> str:
     mime, _encoding = mimetypes.guess_type(path.name)
     if mime not in {"image/jpeg", "image/png", "image/webp"}:
         raise ValueError(f"unsupported reference image format: {path.name}")
-    return f"data:{mime};base64,{base64.b64encode(path.read_bytes()).decode('ascii')}"
+    raw = path.read_bytes()
+    if len(raw) > 120_000:
+        sips_bin = shutil.which("sips")
+        if sips_bin:
+            with tempfile.TemporaryDirectory(prefix="collector_img_") as tmpdir:
+                out = Path(tmpdir) / "scaled.jpg"
+                try:
+                    proc = subprocess.run(
+                        [sips_bin, "-Z", "768", "-s", "format", "jpeg", "-s", "formatOptions", "75", str(path), "--out", str(out)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=10,
+                        check=False,
+                    )
+                    if proc.returncode == 0 and out.is_file():
+                        scaled = out.read_bytes()
+                        if 0 < len(scaled) < len(raw):
+                            return f"data:image/jpeg;base64,{base64.b64encode(scaled).decode('ascii')}"
+                except (OSError, subprocess.SubprocessError):
+                    pass
+    return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
+
+
+def _is_nblol_endpoint(endpoint: str) -> bool:
+    host = (urlsplit(endpoint).hostname or "").casefold()
+    return host == "nblol.cc" or host.endswith(".nblol.cc")
+
+
+def _parse_sse_completion(raw_text: str) -> dict[str, Any]:
+    parts: list[str] = []
+    completion_id: str | None = None
+    model: str | None = None
+    finish_reason: str | None = None
+    usage: dict[str, Any] = {}
+    for line in raw_text.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("data:"):
+            continue
+        data_text = stripped[5:].strip()
+        if not data_text or data_text == "[DONE]":
+            continue
+        try:
+            chunk = json.loads(data_text)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(chunk, dict):
+            continue
+        if isinstance(chunk.get("id"), str) and not completion_id:
+            completion_id = chunk["id"]
+        if isinstance(chunk.get("model"), str) and not model:
+            model = chunk["model"]
+        if isinstance(chunk.get("usage"), dict):
+            usage = chunk["usage"]
+        choices = chunk.get("choices")
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            choice = choices[0]
+            if choice.get("finish_reason") is not None:
+                finish_reason = choice.get("finish_reason")
+            delta = choice.get("delta")
+            if isinstance(delta, dict):
+                text = delta.get("content")
+                if isinstance(text, str):
+                    parts.append(text)
+    payload: dict[str, Any] = {
+        "id": completion_id,
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": "".join(parts)},
+            "finish_reason": finish_reason,
+        }],
+    }
+    if usage:
+        payload["usage"] = usage
+    return payload
+
+
+def _read_completion_payload(response: Any) -> dict[str, Any]:
+    raw_text = response.read().decode("utf-8", "replace")
+    headers = getattr(response, "headers", None)
+    content_type = (headers.get("Content-Type") or "") if headers is not None else ""
+    if "text/event-stream" in content_type.casefold() or raw_text.lstrip().startswith("data:"):
+        return _parse_sse_completion(raw_text)
+    return json.loads(raw_text)
 
 
 def _response_content(payload: dict[str, Any]) -> str:
@@ -348,27 +432,31 @@ def match_product_references(
         for image in preview_frames:
             content.append({"type": "text", "text": f"TikTok video frame: {image.name}"})
             content.append({"type": "image_url", "image_url": {"url": _image_data_url(image)}})
-        body = json.dumps(
-            {
-                "model": model,
-                "temperature": 0,
-                "response_format": {"type": "json_object"},
-                "messages": [
-                    {"role": "system", "content": "You are a cautious product identity verifier. Do not guess."},
-                    {"role": "user", "content": content},
-                ],
-            },
-            ensure_ascii=False,
-        ).encode("utf-8")
+        req_payload: dict[str, Any] = {
+            "model": model,
+            "temperature": 0,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": "You are a cautious product identity verifier. Do not guess."},
+                {"role": "user", "content": content},
+            ],
+        }
+        if _is_nblol_endpoint(endpoint):
+            req_payload["stream"] = True
+        body = json.dumps(req_payload, ensure_ascii=False).encode("utf-8")
         request = urllib.request.Request(
             endpoint,
             data=body,
-            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+                "User-Agent": "VideoAutomationStudio/1.0",
+            },
             method="POST",
         )
         opener = _product_managed_open if config.get("_studio_product_api") else urllib.request.urlopen
         with opener(request, timeout=timeout_s) as response:
-            response_payload = json.loads(response.read().decode("utf-8"))
+            response_payload = _read_completion_payload(response)
         result = _response_json(_response_content(response_payload))
         verdict = str(result.get("product_match", "")).casefold()
         confidence = float(result.get("confidence"))
@@ -664,14 +752,20 @@ def analyze_contact_sheet(
             "contact_sheet": {"name": contact_sheet.name, "sha256": _sha256(contact_sheet)},
             "references": [{"name": path.name, "sha256": _sha256(path)} for path in references],
         })
+        if _is_nblol_endpoint(endpoint):
+            body["stream"] = True
         request = urllib.request.Request(
             endpoint,
             data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+                "User-Agent": "VideoAutomationStudio/1.0",
+            },
             method="POST",
         )
         with _semantic_open(request, timeout=timeout) as response:
-            payload = json.loads(response.read().decode("utf-8"))
+            payload = _read_completion_payload(response)
         choices = payload.get("choices") if isinstance(payload, dict) else None
         if not isinstance(choices, list) or not choices:
             raise ValueError("semantic API returned no choices")

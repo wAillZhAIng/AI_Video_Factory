@@ -135,7 +135,8 @@ class CollectorService:
         return {**root_authorization, "task_id": task_id}
 
     def context(self, task_id: str) -> dict:
-        task = find(self.repository.state(), "tasks", task_id)
+        task = self.repository.read_task(task_id)
+        task = find({"tasks": [task] if task is not None else []}, "tasks", task_id)
         if task["execution_mode"] != "integration":
             raise HTTPException(409, "NOT_REAL_TASK：请在真实采集表单创建独立 Task")
         return TaskContext.model_validate(task["context"]["task_context"]).model_dump(exclude_none=True)
@@ -418,14 +419,18 @@ class CollectorService:
             self.active.pop(run_id, None)
 
     def _inherit_discovery_authorization(self, task_id):
+        snapshot = self.repository.state()
         try:
-            proof = inherit_collector_authorization(self.settings.storage_root, self.repository.state(), task_id)
+            proof = inherit_collector_authorization(self.settings.storage_root, snapshot, task_id)
         except (ExternalBudgetExceeded, OSError, ValueError, KeyError, TypeError) as exc:
             if isinstance(exc, ValueError) and str(exc) == "HISTORY_RETIRED":
                 raise HTTPException(409, str(exc)) from exc
             proof = {"status": "BLOCKED", "error_code": str(exc) if isinstance(exc, ExternalBudgetExceeded)
                 else "COLLECTOR_AUTHORIZATION_EVIDENCE_INVALID", "task_ids": []}
         if proof["status"] in {"READY", "BLOCKED"}:
+            existing = find(snapshot, "tasks", task_id)["context"].get("collection_authorization")
+            if existing == proof and not proof.get("changed") and proof["status"] != "BLOCKED":
+                return proof
             def record(state):
                 root = find(state, "tasks", task_id)
                 root["context"]["collection_authorization"] = proof
@@ -438,7 +443,9 @@ class CollectorService:
     def can_resume_download(self, task_id: str) -> bool:
         if not isinstance(self.adapter, LegacyCollectorAdapter):
             return False
-        result = find(self.repository.state(), "tasks", task_id)["collector_result"]
+        task = self.repository.read_task(task_id)
+        task = find({"tasks": [task] if task is not None else []}, "tasks", task_id)
+        result = task["collector_result"]
         if result.get("decision") in {"accepted", "rejected"} and not result.get("error_code"):
             return False
         return self.adapter.checkpoint(self.context(task_id))["phase"] in {"DOWNLOAD_PENDING", "RESULT_READY", "SOURCE_VERIFICATION_READY"}
@@ -951,13 +958,16 @@ class CollectorService:
         adapter_job = None
         try:
             options = {"on_event": callback, "cancel_event": self.active[run_id], "run_id": run_id}
-            if ":download-resume:" in find((await asyncio.to_thread(self.repository.state)), "runs", run_id).get("idempotency_key", ""):
+            current_run = await asyncio.to_thread(self.repository.read_run, run_id)
+            idempotency_key = (current_run or {}).get("idempotency_key", "")
+            if ":download-resume:" in idempotency_key:
                 options["resume_download"] = True
-            if ":semantic-protocol-retry:" in find((await asyncio.to_thread(self.repository.state)), "runs", run_id).get("idempotency_key", ""):
+            if ":semantic-protocol-retry:" in idempotency_key:
                 options["semantic_retry"] = True
-            if ":detection-resume:" in find((await asyncio.to_thread(self.repository.state)), "runs", run_id).get("idempotency_key", ""):
+            if ":detection-resume:" in idempotency_key:
                 options["detection_resume"] = True
-            self._history_guard(await asyncio.to_thread(self.repository.state), task_id)
+            if await asyncio.to_thread(self.repository.execution_disabled, task_id):
+                raise HTTPException(409, "HISTORY_RETIRED")
             adapter_job = asyncio.create_task(self.adapter.collect_one(await asyncio.to_thread(self.context, task_id), **options))
             raw = await asyncio.shield(adapter_job)
             process.update(raw.pop("_process", {}))

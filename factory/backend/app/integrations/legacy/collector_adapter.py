@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import copy
 import hashlib
 import json
 import os
 import re
 import subprocess
 import threading
+import time
 import urllib.error
 import urllib.request
 from dataclasses import asdict
@@ -35,6 +37,8 @@ class LegacyCollectorAdapter:
         self.runner = runner or ProcessRunner()
         self.python_path = Path(python_path) if python_path else venv_python(self.legacy_root)
         self.timeout_s = timeout_s
+        self._static_probe_lock = threading.Lock()
+        self._static_probe_cache: tuple[tuple, float, list[dict], dict, bool, str] | None = None
 
     def _paths(self, context: Mapping) -> dict[str, str]:
         return StoragePaths(self.storage_root).task_paths(str(context["project_id"]), str(context["task_id"]))
@@ -85,26 +89,47 @@ class LegacyCollectorAdapter:
     def _dry_run(self, context: Mapping) -> dict:
         if context.get("task_id"):
             self._paths(context)
-        checks = []
-        for name in ("src/pipeline.py", "src/config.py", "src/browser.py", "src/tiktok_search.py", "src/metrics.py", "src/video_analysis.py", "src/vidbee_handoff.py"):
+        module_names = ("src/pipeline.py", "src/config.py", "src/browser.py", "src/tiktok_search.py", "src/metrics.py", "src/video_analysis.py", "src/vidbee_handoff.py")
+        mtimes = []
+        for name in module_names:
             path = self.legacy_root / name
-            status = "READY"
             try:
-                tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-                valid = True
-                if name == "src/pipeline.py":
-                    method = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "process_hit")
-                    valid = [arg.arg for arg in method.args.args] == ["self", "browser", "spec", "hit", "checkpoint"]
-                    if not valid:
-                        status = "ERROR"
-            except (SyntaxError, StopIteration):
-                valid, status = False, "ERROR"
+                st = path.stat()
+                mtimes.append((name, st.st_mtime_ns, st.st_size))
             except OSError:
-                valid = False
-                status = "MISSING"
-            checks.append({"name": name, "ok": valid, "status": status, "message": "旧模块源码及调用签名可读" if valid else "旧模块缺失或调用签名不匹配",
-                           "error_code": None if valid else "LEGACY_MODULE_INVALID"})
+                mtimes.append((name, None, None))
         executable = self.python_path.is_file() and os.access(self.python_path, os.X_OK)
+        probe_key = (str(self.legacy_root), str(self.python_path), executable, tuple(mtimes))
+        cached_probe = None
+        now_mono = time.monotonic()
+        with self._static_probe_lock:
+            if (self._static_probe_cache is not None
+                    and self._static_probe_cache[0] == probe_key
+                    and now_mono - self._static_probe_cache[1] < 60.0):
+                cached_probe = self._static_probe_cache
+        checks = []
+        if cached_probe is not None:
+            checks.extend(copy.deepcopy(cached_probe[2]))
+        else:
+            for name in module_names:
+                path = self.legacy_root / name
+                status = "READY"
+                try:
+                    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+                    valid = True
+                    if name == "src/pipeline.py":
+                        method = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "process_hit")
+                        valid = [arg.arg for arg in method.args.args] == ["self", "browser", "spec", "hit", "checkpoint"]
+                        if not valid:
+                            status = "ERROR"
+                except (SyntaxError, StopIteration):
+                    valid, status = False, "ERROR"
+                except OSError:
+                    valid = False
+                    status = "MISSING"
+                checks.append({"name": name, "ok": valid, "status": status, "message": "旧模块源码及调用签名可读" if valid else "旧模块缺失或调用签名不匹配",
+                               "error_code": None if valid else "LEGACY_MODULE_INVALID"})
+        module_checks_snapshot = copy.deepcopy(checks)
         python_check = {"name": "legacy_python", "ok": executable, "path": str(self.python_path),
                        "message": "现有 Python 可执行" if executable else "Factory 指定的旧 Python 不存在或不可执行；不会安装第二套环境",
                        "error_code": None if executable else "LEGACY_PYTHON_NOT_EXECUTABLE"}
@@ -138,20 +163,28 @@ class LegacyCollectorAdapter:
             checks.append({"name": "product_images", "ok": images_ready, "count": len(images), "missing": sum(not path.is_file() for path in images),
                            "message": "任务产品图存在且属于受控参考图目录" if images_ready else "任务产品图缺失或不属于受控参考图目录",
                            "error_code": None if images_ready else "PRODUCT_IMAGES_UNAVAILABLE"})
-        import_ok, import_error = False, "legacy Python is unavailable"
-        python_info = {}
-        if executable:
-            try:
-                probe = subprocess.run([str(self.python_path), "-B", "-c", "import json,sys;print('FACTORY_PYTHON '+json.dumps({'executable':sys.executable,'version':sys.version.split()[0]}),flush=True);import src.pipeline,src.browser,src.video_analysis,src.vidbee_handoff;print('IMPORT_OK')"],
-                                       cwd=self.legacy_root, env={**{key: os.environ[key] for key in BASE_ENV_KEYS if key in os.environ}, "PYTHONDONTWRITEBYTECODE": "1"},
-                                       capture_output=True, text=True, timeout=10)
-                python_info = next((json.loads(line.removeprefix("FACTORY_PYTHON ")) for line in probe.stdout.splitlines() if line.startswith("FACTORY_PYTHON ")), {})
-                import_ok = probe.returncode == 0 and bool(python_info.get("version")) and "IMPORT_OK" in probe.stdout
-                import_error = redact(probe.stderr[:600], tuple(keys.values())) or "没有返回 Python 版本与模块导入确认；请检查 Factory 指定的解释器" if not import_ok else ""
-                if not python_info.get("version"):
-                    python_check.update(ok=False, error_code="LEGACY_PYTHON_INVALID_EXECUTABLE", message="指定可执行文件没有返回 Python 版本信息")
-            except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                import_error = type(exc).__name__
+        if cached_probe is not None:
+            python_info = copy.deepcopy(cached_probe[3])
+            import_ok = cached_probe[4]
+            import_error = cached_probe[5]
+        else:
+            import_ok, import_error = False, "legacy Python is unavailable"
+            python_info = {}
+            if executable:
+                try:
+                    probe = subprocess.run([str(self.python_path), "-B", "-c", "import json,sys;print('FACTORY_PYTHON '+json.dumps({'executable':sys.executable,'version':sys.version.split()[0]}),flush=True);import src.pipeline,src.browser,src.video_analysis,src.vidbee_handoff;print('IMPORT_OK')"],
+                                           cwd=self.legacy_root, env={**{key: os.environ[key] for key in BASE_ENV_KEYS if key in os.environ}, "PYTHONDONTWRITEBYTECODE": "1"},
+                                           capture_output=True, text=True, timeout=10)
+                    python_info = next((json.loads(line.removeprefix("FACTORY_PYTHON ")) for line in probe.stdout.splitlines() if line.startswith("FACTORY_PYTHON ")), {})
+                    import_ok = probe.returncode == 0 and bool(python_info.get("version")) and "IMPORT_OK" in probe.stdout
+                    import_error = redact(probe.stderr[:600], tuple(keys.values())) or "没有返回 Python 版本与模块导入确认；请检查 Factory 指定的解释器" if not import_ok else ""
+                    if not python_info.get("version"):
+                        python_check.update(ok=False, error_code="LEGACY_PYTHON_INVALID_EXECUTABLE", message="指定可执行文件没有返回 Python 版本信息")
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    import_error = type(exc).__name__
+            if import_ok and all(item["ok"] for item in module_checks_snapshot):
+                with self._static_probe_lock:
+                    self._static_probe_cache = (probe_key, time.monotonic(), module_checks_snapshot, copy.deepcopy(python_info), import_ok, import_error)
         python_check.update(python_info)
         checks.append({"name": "legacy_import_smoke", "ok": import_ok, "error": import_error,
                        "message": "旧模块真实导入通过；未执行采集" if import_ok else "旧模块导入失败：" + import_error,

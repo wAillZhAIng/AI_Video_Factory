@@ -127,6 +127,35 @@ def verify_composition_decode_clock(path, media):
             "continuous_dts_verified": True, "dts_not_later_than_pts": True}
 
 
+def verify_reconstructed_composition(composition, source, output, *, expected_size, expected_fps=30.0):
+    """Validate a Tier-B reconstructed composition (30fps, 9:16/16:9, hook/speed edited, AAC audio)."""
+    if (output["width"], output["height"]) != tuple(expected_size) or output["codec"] != "h264":
+        raise RuntimeError("reconstructed_composition_video_format_invalid")
+    if not output.get("frame_count") or output["frame_count"] <= 0:
+        raise RuntimeError("reconstructed_composition_zero_frames")
+    if not output.get("duration") or output["duration"] < 0.3:
+        raise RuntimeError("reconstructed_composition_duration_invalid")
+    if abs(float(output["fps"]) - float(expected_fps)) > 1.5:
+        raise RuntimeError("reconstructed_composition_fps_invalid")
+    audio_codec = None
+    if source.get("audio"):
+        if len(output.get("audio") or []) != 1:
+            raise RuntimeError("reconstructed_composition_audio_missing")
+        audio_codec = output["audio"][0].get("codec_name")
+        if audio_codec != "aac":
+            raise RuntimeError(f"reconstructed_composition_audio_codec_invalid:{audio_codec}")
+    return {
+        "policy": "reconstructed-tier-b-v2",
+        "reconstructed": True,
+        "frame_count": int(output["frame_count"]),
+        "fps": round(float(output["fps"]), 3),
+        "duration": round(float(output["duration"]), 3),
+        "width": int(output["width"]),
+        "height": int(output["height"]),
+        "audio_codec": audio_codec,
+    }
+
+
 def verify_composition_timeline(composition, source, output):
     if (output["frame_count"] != source["frame_count"] or abs(output["fps"] - source["fps"]) > .001
             or abs(output["duration"] - source["frame_count"] / source["fps"]) > 1 / source["fps"]):

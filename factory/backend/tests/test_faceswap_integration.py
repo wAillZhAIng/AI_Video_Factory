@@ -556,5 +556,66 @@ class CollectorAutoHandoffTests(unittest.IsolatedAsyncioTestCase):
                             for a in self.repository.data.get("audits", [])))
 
 
+class TierBReconstructedCompositionTests(unittest.TestCase):
+    def test_verify_reconstructed_composition_enforces_30fps_1080x1920_and_aac(self):
+        from app.integrations.media_contract import verify_reconstructed_composition
+
+        source = {"audio": [{"codec_name": "aac", "sample_rate": "44100", "channels": 2}]}
+        good_out = {
+            "width": 1080, "height": 1920, "codec": "h264", "frame_count": 1120,
+            "fps": 30.0, "duration": 37.33,
+            "audio": [{"codec_name": "aac", "sample_rate": "48000", "channels": 2}],
+        }
+        res = verify_reconstructed_composition("out.mp4", source, good_out, expected_size=(1080, 1920), expected_fps=30.0)
+        self.assertTrue(res["reconstructed"])
+        self.assertEqual(res["audio_codec"], "aac")
+
+        bad_alac = {**good_out, "audio": [{"codec_name": "alac", "sample_rate": "44100", "channels": 2}]}
+        with self.assertRaises(RuntimeError):
+            verify_reconstructed_composition("out.mp4", source, bad_alac, expected_size=(1080, 1920), expected_fps=30.0)
+
+        bad_size = {**good_out, "height": 1926}
+        with self.assertRaises(RuntimeError):
+            verify_reconstructed_composition("out.mp4", source, bad_size, expected_size=(1080, 1920), expected_fps=30.0)
+
+    def test_completed_videos_accepts_reconstructed_different_frame_count(self):
+        from app.integrations.completed_videos import verified_composition_manifest
+
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = Path(tmp).resolve()
+            mpath = storage / "manifest.json"
+            manifest = {
+                "schema": "factory.composition.v1",
+                "status": "READY",
+                "full_decode_verified": True,
+                "execution_scope": "PRODUCTION",
+                "cutout_inference_executions": 0,
+                "task_id": "t1",
+                "context_id": "ctx1",
+                "person_asset_id": "p1",
+                "background_asset_id": "b1",
+                "rgb_sha256": "r" * 64,
+                "alpha_sha256": "a" * 64,
+                "source_sha256": "s" * 64,
+                "background_sha256": "g" * 64,
+                "output_sha256": "o" * 64,
+                "source_media": {"frame_count": 2478},
+                "output_media": {"frame_count": 1120},
+                "timeline_reconstructed": True,
+            }
+            mpath.write_text(json.dumps(manifest), encoding="utf-8")
+            task = {"id": "t1", "context": {"task_context": {"context_id": "ctx1"}}}
+            source = {"id": "s1", "sha256": "s" * 64}
+            person = {
+                "id": "p1", "sha256": "r" * 64, "source_system": "Jianying",
+                "probe_metadata": {"frame_count": 2478},
+                "legacy_reference": {"alpha_sha256": "a" * 64, "source_sha256": "s" * 64},
+            }
+            background = {"id": "b1", "sha256": "g" * 64}
+            composition = {"id": "c1", "sha256": "o" * 64, "legacy_reference": {"manifest_path": str(mpath)}}
+            digest = verified_composition_manifest(storage, task, source, person, background, composition)
+            self.assertEqual(len(digest), 64)
+
+
 if __name__ == "__main__":
     unittest.main()

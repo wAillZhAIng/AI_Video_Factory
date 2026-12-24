@@ -35,9 +35,15 @@ from core import (  # noqa: E402
     iou,
     lab_match,
 )
+from audio_reconstructor import reconstruct_audio_and_subtitles  # noqa: E402
 from face_synthesizer import synthesize  # noqa: E402
 from models import missing  # noqa: E402
-from video_variations import VideoVariationRenderer, build_variation_plan  # noqa: E402
+from video_variations import (  # noqa: E402
+    TARGET_FPS,
+    VideoVariationRenderer,
+    build_variation_plan,
+    reconstruct_timeline_and_finalize,
+)
 
 
 def _sha256_file(path: Path) -> str:
@@ -105,9 +111,9 @@ def _build_encode_cmd(width: int, height: int, rate: Fraction, frame_count: int,
     ]
 
 
-def _analysis_cache_key(rgb_sha256: str, config: dict, stride: int) -> str:
+def _analysis_cache_key(rgb_sha256: str, config: dict, stride: int, *, target_fps: float | None = None) -> str:
     payload = {
-        "v": 1,
+        "v": 2 if target_fps is not None else 1,
         "rgb_sha256": rgb_sha256,
         "stride": stride,
         "multi_host_mode": config["multi_host_mode"],
@@ -119,6 +125,8 @@ def _analysis_cache_key(rgb_sha256: str, config: dict, stride: int) -> str:
         "occlusion_skip_visible": float(config["occlusion_skip_visible"]),
         "mask_blur": float(config["mask_blur"]),
     }
+    if target_fps is not None:
+        payload["target_fps"] = round(float(target_fps), 3)
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:24]
 
 
@@ -152,17 +160,20 @@ def ensure_analysis_cache(
     config: dict,
     cache_root: Path,
     *,
+    target_fps: float | None = None,
     ffmpeg: str = "ffmpeg",
 ) -> tuple[dict, dict[str, np.ndarray], bool]:
-    stride = max(1, int(config.get("frame_stride_60fps", 2))) if fps_value >= 50.0 else 1
-    key = _analysis_cache_key(rgb_sha256, config, stride)
+    effective_fps = float(target_fps) if target_fps is not None else float(fps_value)
+    stride = max(1, int(config.get("frame_stride_60fps", 2))) if effective_fps >= 50.0 else 1
+    key = _analysis_cache_key(rgb_sha256, config, stride, target_fps=target_fps)
     cache_dir = cache_root / key
     meta_path = cache_dir / "analysis_meta.json"
     npz_path = cache_dir / "analysis_frames.npz"
     if meta_path.is_file() and npz_path.is_file():
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        if (meta.get("rgb_sha256") == rgb_sha256 and meta.get("frame_count") == frame_count
-                and meta.get("width") == width and meta.get("height") == height):
+        if (meta.get("rgb_sha256") == rgb_sha256
+                and meta.get("width") == width and meta.get("height") == height
+                and (target_fps is not None or meta.get("frame_count") == frame_count)):
             with np.load(str(npz_path)) as loaded:
                 arrays = {name: loaded[name] for name in loaded.files}
             return meta, arrays, True
@@ -177,37 +188,53 @@ def ensure_analysis_cache(
     if second is not None:
         refs.append(second["embedding"].astype(np.float32))
     num_targets = len(refs)
-    num_keyframes = (frame_count + stride - 1) // stride
+    expected_frames = (
+        max(1, int(round((frame_count / max(1.0, fps_value)) * effective_fps)))
+        if target_fps is not None and abs(fps_value - effective_fps) > 0.5
+        else frame_count
+    )
+    capacity = expected_frames + 16
+    num_keyframes_cap = (capacity + stride - 1) // stride
 
-    has_face = np.zeros((num_keyframes, num_targets), dtype=bool)
-    kps_arr = np.zeros((num_keyframes, num_targets, 5, 2), dtype=np.float32)
-    inv_mat_arr = np.zeros((num_keyframes, num_targets, 2, 3), dtype=np.float32)
-    weight_arr = np.zeros((num_keyframes, num_targets), dtype=np.float32)
-    base_mask_arr = np.zeros((num_keyframes, num_targets, 256, 256), dtype=np.uint8)
-    occluded_arr = np.zeros((num_keyframes, num_targets), dtype=np.uint8)
-    profile_arr = np.zeros((num_keyframes, num_targets), dtype=np.uint8)
+    has_face = np.zeros((num_keyframes_cap, num_targets), dtype=bool)
+    kps_arr = np.zeros((num_keyframes_cap, num_targets, 5, 2), dtype=np.float32)
+    inv_mat_arr = np.zeros((num_keyframes_cap, num_targets, 2, 3), dtype=np.float32)
+    weight_arr = np.zeros((num_keyframes_cap, num_targets), dtype=np.float32)
+    base_mask_arr = np.zeros((num_keyframes_cap, num_targets, 256, 256), dtype=np.uint8)
+    occluded_arr = np.zeros((num_keyframes_cap, num_targets), dtype=np.uint8)
+    profile_arr = np.zeros((num_keyframes_cap, num_targets), dtype=np.uint8)
 
     inner = box_mask(256, float(config["mask_blur"]))
     frame_bytes = width * height * 3
-    proc = _ffmpeg_reader(rgb_path, width, height, pix_fmt="bgr24", ffmpeg=ffmpeg)
+    fps_vf = f"fps={effective_fps:.6g}" if (target_fps is not None and abs(fps_value - effective_fps) > 0.5) else None
+    proc = _ffmpeg_reader(rgb_path, width, height, pix_fmt="bgr24", vf=fps_vf, ffmpeg=ffmpeg)
     last_boxes: dict[int, np.ndarray] = {}
     smoothed: dict[int, np.ndarray] = {}
-    dummy_emb = np.zeros((1, 512), dtype=np.float32)
-    dummy_emb[0, 0] = 1.0
 
-    # We compute the exact affine crop geometry without running Swapper inference here.
     from core import warp_face  # noqa: E402
 
     frames_read = 0
     try:
-        for i in range(frame_count):
+        while True:
             raw = _read_exact(proc.stdout, frame_bytes)
-            if raw is None or len(raw) != frame_bytes:
-                raise RuntimeError(f"FACESWAP_RGB_SHORT_READ:{i}/{frame_count}")
+            if raw is None:
+                break
+            if len(raw) != frame_bytes:
+                raise RuntimeError(f"FACESWAP_RGB_SHORT_READ:{frames_read}/{expected_frames}")
+            i = frames_read
             frames_read += 1
             if i % stride != 0:
                 continue
             k_idx = i // stride
+            if k_idx >= len(has_face):
+                grow = max(64, len(has_face) // 4)
+                has_face = np.concatenate([has_face, np.zeros((grow, num_targets), dtype=bool)], axis=0)
+                kps_arr = np.concatenate([kps_arr, np.zeros((grow, num_targets, 5, 2), dtype=np.float32)], axis=0)
+                inv_mat_arr = np.concatenate([inv_mat_arr, np.zeros((grow, num_targets, 2, 3), dtype=np.float32)], axis=0)
+                weight_arr = np.concatenate([weight_arr, np.zeros((grow, num_targets), dtype=np.float32)], axis=0)
+                base_mask_arr = np.concatenate([base_mask_arr, np.zeros((grow, num_targets, 256, 256), dtype=np.uint8)], axis=0)
+                occluded_arr = np.concatenate([occluded_arr, np.zeros((grow, num_targets), dtype=np.uint8)], axis=0)
+                profile_arr = np.concatenate([profile_arr, np.zeros((grow, num_targets), dtype=np.uint8)], axis=0)
             frame = np.frombuffer(raw, dtype=np.uint8).reshape((height, width, 3))
             faces = detector(frame) or []
             for t_idx, reference in enumerate(refs):
@@ -259,16 +286,19 @@ def ensure_analysis_cache(
         err = proc.stderr.read().decode(errors="replace") if proc.stderr else ""
         if proc.wait():
             raise RuntimeError("FACESWAP_RGB_DECODE_FAILED:" + err[-400:])
-    if frames_read != frame_count:
-        raise RuntimeError(f"FACESWAP_RGB_FRAME_MISMATCH:{frames_read}/{frame_count}")
+    if frames_read <= 0 or (target_fps is None and frames_read != frame_count):
+        raise RuntimeError(f"FACESWAP_RGB_FRAME_MISMATCH:{frames_read}/{expected_frames}")
 
+    num_keyframes = (frames_read + stride - 1) // stride
     meta = {
-        "schema": "faceswap.analysis_cache.v1",
+        "schema": "faceswap.analysis_cache.v2" if target_fps is not None else "faceswap.analysis_cache.v1",
         "cache_key": key,
         "rgb_sha256": rgb_sha256,
-        "frame_count": frame_count,
+        "source_frame_count": frame_count,
+        "frame_count": frames_read,
         "num_keyframes": num_keyframes,
         "stride": stride,
+        "target_fps": effective_fps,
         "width": width,
         "height": height,
         "gender": analysis["gender"],
@@ -281,13 +311,13 @@ def ensure_analysis_cache(
     }
     arrays = {
         "refs": np.stack(refs).astype(np.float32),
-        "has_face": has_face,
-        "kps": kps_arr,
-        "inv_matrix": inv_mat_arr,
-        "weight": weight_arr,
-        "base_mask_u8": base_mask_arr,
-        "occluded": occluded_arr,
-        "profile": profile_arr,
+        "has_face": has_face[:num_keyframes],
+        "kps": kps_arr[:num_keyframes],
+        "inv_matrix": inv_mat_arr[:num_keyframes],
+        "weight": weight_arr[:num_keyframes],
+        "base_mask_u8": base_mask_arr[:num_keyframes],
+        "occluded": occluded_arr[:num_keyframes],
+        "profile": profile_arr[:num_keyframes],
     }
 
     with tempfile.TemporaryDirectory(prefix="." + key + ".", dir=cache_root) as staging:
@@ -366,20 +396,6 @@ def resolve_target_faces(request: dict, meta: dict, refs: np.ndarray, config: di
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def _prepare_background(path: Path, width: int, height: int) -> np.ndarray:
-    bg = cv2.imread(str(path), cv2.IMREAD_COLOR)
-    if bg is None or bg.size == 0:
-        raise RuntimeError("FACESWAP_BACKGROUND_UNREADABLE")
-    bh, bw = bg.shape[:2]
-    scale = max(width / float(bw), height / float(bh))
-    nw = max(width, int(round(bw * scale)))
-    nh = max(height, int(round(bh * scale)))
-    resized = cv2.resize(bg, (nw, nh), interpolation=cv2.INTER_LANCZOS4)
-    x0 = max(0, (nw - width) // 2)
-    y0 = max(0, (nh - height) // 2)
-    return np.ascontiguousarray(resized[y0:y0 + height, x0:x0 + width])
-
-
 def render_swapped_background(request: dict, config: dict) -> dict:
     started = time.monotonic()
     rgb_path = Path(request["rgb_path"]).resolve(strict=True)
@@ -395,24 +411,33 @@ def render_swapped_background(request: dict, config: dict) -> dict:
     source_height = int(request["source_height"])
     width = int(request["width"])
     height = int(request["height"])
-    frame_count = int(request["frame_count"])
-    rate = Fraction(str(request["fps_rational"]))
+    source_frame_count = int(request["frame_count"])
+    source_rate = Fraction(str(request["fps_rational"]))
+    source_fps = float(source_rate)
     crf = int(request.get("crf", config.get("crf", 18)))
 
+    dedup_v2 = bool(request.get("dedup_v2", True))
+    target_fps = float(request.get("target_fps", TARGET_FPS)) if dedup_v2 else source_fps
+    render_rate = Fraction(int(round(target_fps)), 1) if dedup_v2 else source_rate
+    downsample_fps = dedup_v2 and abs(source_fps - target_fps) > 0.5
+
     meta, arrays, cache_hit = ensure_analysis_cache(
-        rgb_path, request["rgb_sha256"], frame_count,
-        source_width, source_height, float(rate), config, cache_root,
+        rgb_path, request["rgb_sha256"], source_frame_count,
+        source_width, source_height, source_fps, config, cache_root,
+        target_fps=target_fps if dedup_v2 else None,
     )
+    frame_count = int(meta["frame_count"])
     targets = resolve_target_faces(request, meta, arrays["refs"], config, work_dir)
     embeddings = [t["embedding"] for t in targets]
 
-    bg_bgr = _prepare_background(bg_path, source_width, source_height)
-    bg_u16 = bg_bgr.astype(np.uint16)
+    bg_raw = cv2.imread(str(bg_path), cv2.IMREAD_COLOR)
+    if bg_raw is None or bg_raw.size == 0:
+        raise RuntimeError("FACESWAP_BACKGROUND_UNREADABLE")
 
     variation_plan = build_variation_plan(
         request,
         frame_count=frame_count,
-        fps=float(rate),
+        fps=float(render_rate),
         source_width=source_width,
         source_height=source_height,
         width=width,
@@ -424,15 +449,14 @@ def render_swapped_background(request: dict, config: dict) -> dict:
         source_height=source_height,
         width=width,
         height=height,
-        bg_bgr=bg_bgr,
+        frame_count=frame_count,
+        bg_bgr=bg_raw,
     )
 
     swapper = Swapper(config)
     enhancer = Enhancer(config) if config.get("enhancer_enabled") else None
     enhancer_blend = float(config.get("enhancer_blend", 0.55))
     color_strength = float(config.get("color_match_strength", 0.65))
-
-    from core import warp_face  # noqa: E402
 
     stride = int(meta["stride"])
     has_face = arrays["has_face"]
@@ -443,34 +467,41 @@ def render_swapped_background(request: dict, config: dict) -> dict:
     occluded_arr = arrays["occluded"]
     profile_arr = arrays["profile"]
 
-    rgb_proc = _ffmpeg_reader(rgb_path, source_width, source_height, pix_fmt="bgr24")
-    alpha_proc = _ffmpeg_reader(
-        alpha_path, source_width, source_height,
-        pix_fmt="gray", vf="scale=in_range=full:out_range=full,format=gray",
+    rgb_vf = f"fps={target_fps:.6g}" if downsample_fps else None
+    alpha_vf = (
+        f"fps={target_fps:.6g},scale=in_range=full:out_range=full,format=gray"
+        if downsample_fps
+        else "scale=in_range=full:out_range=full,format=gray"
     )
-    rate_text = f"{rate.numerator}/{rate.denominator}"
-    enc_cmd = _build_encode_cmd(width, height, rate, frame_count, crf, output_path)
+    rgb_proc = _ffmpeg_reader(rgb_path, source_width, source_height, pix_fmt="bgr24", vf=rgb_vf)
+    alpha_proc = _ffmpeg_reader(alpha_path, source_width, source_height, pix_fmt="gray", vf=alpha_vf)
+
+    pass1_output = (work_dir / "visual_30fps.mp4") if dedup_v2 else output_path
+    use_vt = _supports_videotoolbox()
+    enc_cmd = _build_encode_cmd(width, height, render_rate, frame_count, crf, pass1_output, use_videotoolbox=use_vt)
     enc_proc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
 
     rgb_bytes = source_width * source_height * 3
     alpha_bytes = source_width * source_height
     stats = {"total": frame_count, "swapped": 0, "occluded_faded": 0, "profile_faded": 0, "no_match": 0}
     last_patches: dict[int, tuple] = {}
-    resize_out = (source_width, source_height) != (width, height)
+    rendered_frames = 0
 
     try:
         for i in range(frame_count):
             raw_rgb = _read_exact(rgb_proc.stdout, rgb_bytes)
             raw_alpha = _read_exact(alpha_proc.stdout, alpha_bytes)
-            if raw_rgb is None or len(raw_rgb) != rgb_bytes:
+            if raw_rgb is None or raw_alpha is None:
+                break
+            if len(raw_rgb) != rgb_bytes:
                 raise RuntimeError(f"FACESWAP_COMPOSE_RGB_SHORT_READ:{i}/{frame_count}")
-            if raw_alpha is None or len(raw_alpha) != alpha_bytes:
+            if len(raw_alpha) != alpha_bytes:
                 raise RuntimeError(f"FACESWAP_COMPOSE_ALPHA_SHORT_READ:{i}/{frame_count}")
 
             fg = np.frombuffer(raw_rgb, dtype=np.uint8).reshape((source_height, source_width, 3)).copy()
             alpha = np.frombuffer(raw_alpha, dtype=np.uint8).reshape((source_height, source_width))
 
-            k_idx = i // stride
+            k_idx = min(i // stride, len(has_face) - 1)
             is_keyframe = (i % stride == 0)
             frame_swapped = False
             if is_keyframe:
@@ -520,13 +551,13 @@ def render_swapped_background(request: dict, config: dict) -> dict:
             if frame_swapped:
                 stats["swapped"] += 1
 
-            fg, alpha = variation_renderer.apply_foreground(fg, alpha)
+            bg_u16 = variation_renderer.render_background(i).astype(np.uint16)
+            fg, alpha = variation_renderer.apply_foreground(fg, alpha, frame_idx=i)
             a3 = alpha[..., None].astype(np.uint16)
             comp = ((bg_u16 * (255 - a3) + fg.astype(np.uint16) * a3 + 127) // 255).astype(np.uint8)
-            if resize_out:
-                comp = cv2.resize(comp, (width, height), interpolation=cv2.INTER_LANCZOS4)
             comp = variation_renderer.apply_composite(comp, i)
             enc_proc.stdin.write(np.ascontiguousarray(comp).tobytes())
+            rendered_frames += 1
     finally:
         for p in (rgb_proc, alpha_proc):
             if p.stdout:
@@ -540,10 +571,53 @@ def render_swapped_background(request: dict, config: dict) -> dict:
         if enc_proc.wait():
             raise RuntimeError("FACESWAP_COMPOSE_ENCODE_FAILED:" + enc_err[-800:])
 
-    coverage = round(stats["swapped"] / max(1, frame_count), 4)
+    if rendered_frames <= 0:
+        raise RuntimeError("FACESWAP_COMPOSE_ZERO_FRAMES")
+    stats["total"] = rendered_frames
+
+    audio_receipt: dict | None = None
+    if dedup_v2:
+        audio_src_raw = request.get("audio_source_path")
+        audio_source = Path(audio_src_raw).resolve() if audio_src_raw and Path(audio_src_raw).is_file() else None
+        if audio_source is None and bool(request.get("has_source_audio")):
+            audio_source = rgb_path
+        expected_dur = float(variation_plan["timeline"]["expected_duration_s"])
+        audio_path: Path | None = None
+        subtitle_path: Path | None = None
+        if audio_source is not None:
+            audio_receipt = reconstruct_audio_and_subtitles(
+                audio_source=audio_source,
+                work_dir=work_dir,
+                cache_root=cache_root,
+                request=request,
+                detected_gender=meta.get("gender"),
+                target_duration_s=expected_dur,
+                width=width,
+                height=height,
+                seed=int(variation_plan["seed"]),
+            )
+            audio_path = Path(audio_receipt["audio_path"]) if audio_receipt.get("audio_path") else None
+            subtitle_path = Path(audio_receipt["subtitle_path"]) if audio_receipt.get("subtitle_path") else None
+
+        reconstruct_timeline_and_finalize(
+            visual_path=pass1_output,
+            audio_path=audio_path,
+            subtitle_path=subtitle_path,
+            output_path=output_path,
+            variation_plan=variation_plan,
+            use_videotoolbox=use_vt,
+        )
+        for temp_artifact in (pass1_output, audio_path, subtitle_path):
+            if temp_artifact is not None and temp_artifact != output_path:
+                try:
+                    temp_artifact.unlink()
+                except OSError:
+                    pass
+
+    coverage = round(stats["swapped"] / max(1, rendered_frames), 4)
     primary_target = targets[0]
     receipt = {
-        "schema": "faceswap.stream_compose.v1",
+        "schema": "faceswap.stream_compose.v2" if dedup_v2 else "faceswap.stream_compose.v1",
         "status": "READY",
         "task_id": request.get("task_id"),
         "prompt_id": request.get("prompt_id"),
@@ -563,12 +637,15 @@ def render_swapped_background(request: dict, config: dict) -> dict:
         "stats": stats,
         "faces": [{k: v for k, v in t.items() if k != "embedding"} for t in targets],
         "video_variations": variation_plan,
+        "audio_reconstruction": audio_receipt,
+        "timeline_reconstructed": dedup_v2,
         "config": {
             "swapper_model": config["swapper_model"],
             "swap_passes": int(config["swap_passes"]),
             "enhancer_enabled": bool(config["enhancer_enabled"]),
             "enhancer_blend": float(config["enhancer_blend"]),
             "frame_stride": stride,
+            "target_fps": target_fps,
             "color_match_strength": color_strength,
             "max_host_similarity": float(config["max_host_similarity"]),
         },
