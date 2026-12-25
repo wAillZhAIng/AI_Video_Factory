@@ -262,7 +262,7 @@ def _prompt_response_without_key(value, api_key):
 
 
 def _is_nblol_endpoint(endpoint: str) -> bool:
-    host = (urlsplit(endpoint).hostname or "").casefold()
+    host = (urllib.parse.urlsplit(endpoint).hostname or "").casefold()
     return host == "nblol.cc" or host.endswith(".nblol.cc")
 
 
