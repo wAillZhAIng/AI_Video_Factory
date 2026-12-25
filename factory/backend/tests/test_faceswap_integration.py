@@ -616,6 +616,84 @@ class TierBReconstructedCompositionTests(unittest.TestCase):
             digest = verified_composition_manifest(storage, task, source, person, background, composition)
             self.assertEqual(len(digest), 64)
 
+    def test_extract_job_ordinal_and_stat_guarded_digest(self):
+        self.assertEqual(compose_worker._extract_job_ordinal({"id": "BG07"}), 7)
+        self.assertEqual(compose_worker._extract_job_ordinal({"id": "BG20", "ordinal": None}), 20)
+        self.assertEqual(compose_worker._extract_job_ordinal({"id": "BG02", "ordinal": 15}), 15)
+        self.assertEqual(compose_worker._extract_job_ordinal(None), 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = Path(tmp).resolve()
+            big = storage / "big.mkv"
+            payload = b"x" * (4 * 1024 * 1024 + 128)
+            big.write_bytes(payload)
+            expected = sha(payload)
+            self.assertEqual(compose_worker.verified_digest(big, storage), expected)
+            self.assertTrue((storage / "faceswap_cache" / ".verified_digests.json").is_file())
+            with patch.object(compose_worker, "digest", side_effect=AssertionError("should hit stat cache")):
+                self.assertEqual(compose_worker.verified_digest(big, storage), expected)
+
+
+class PlanBPipelinedExecutionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_parallel_compose_waits_for_first_gate_then_overlaps_bg_and_dual_compose(self):
+        import asyncio
+        from tests import test_videofusion_completion as vf_tests
+
+        case = vf_tests.VideoFusionCompletionTests("test_approval_to_twenty_without_new_review_then_archive")
+        await case.asyncSetUp()
+        try:
+            fake_faceswap = MagicMock()
+            fake_faceswap.is_enabled.return_value = True
+            fake_faceswap.build_compose_payload.side_effect = lambda task, person, prompt, state=None: {
+                "enabled": True, "generation": 1, "settings": {"swap_passes": 1},
+                "face_plan": {"mode": "auto_new", "seed": 100 + int(prompt["ordinal"])},
+            }
+            case.service.faceswap = fake_faceswap
+
+            active_composes = 0
+            max_concurrent_composes = 0
+            bg2_started_after_compose1_done = False
+            compose1_done = False
+            bg_during_compose = False
+            orig_vs = case.service._video_stage
+
+            async def timed_video_stage(batch_id, task_id, stage, context, prompt=None):
+                nonlocal active_composes, max_concurrent_composes, compose1_done, bg2_started_after_compose1_done, bg_during_compose
+                ordinal = prompt["ordinal"] if prompt else None
+                if stage == "background":
+                    if ordinal == 2:
+                        bg2_started_after_compose1_done = compose1_done
+                    if active_composes > 0:
+                        bg_during_compose = True
+                    await asyncio.sleep(0.004)
+                    return await orig_vs(batch_id, task_id, stage, context, prompt)
+                if stage == "compose":
+                    active_composes += 1
+                    max_concurrent_composes = max(max_concurrent_composes, active_composes)
+                    try:
+                        await asyncio.sleep(0.015)
+                        res = await orig_vs(batch_id, task_id, stage, context, prompt)
+                    finally:
+                        active_composes -= 1
+                    if ordinal == 1:
+                        compose1_done = True
+                    return res
+                return await orig_vs(batch_id, task_id, stage, context, prompt)
+
+            case.service._video_stage = timed_video_stage
+            await case.pipeline()
+
+            state = case.repository.state()
+            task = state["tasks"][0]
+            self.assertEqual(task["status"], "COMPLETED")
+            self.assertTrue(bg2_started_after_compose1_done)
+            self.assertTrue(bg_during_compose)
+            self.assertEqual(max_concurrent_composes, 2)
+            queue_completed = task["context"]["person_serial_queues"][0]["completed"][0]["assets"]
+            self.assertEqual([row["ordinal"] for row in queue_completed], list(range(1, 21)))
+        finally:
+            await case.asyncTearDown()
+
 
 if __name__ == "__main__":
     unittest.main()

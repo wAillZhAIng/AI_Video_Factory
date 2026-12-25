@@ -60,6 +60,7 @@ class ProductionReadiness:
         self._lane_locks = {
             "collector": asyncio.Lock(),
             "production": asyncio.Lock(),
+            "compose": asyncio.Lock(),
             "full": asyncio.Lock(),
         }
         self.preparation_id = None
@@ -167,6 +168,8 @@ class ProductionReadiness:
     def _lane_for_stage(self, stage: str | None) -> str:
         if stage in {"collector", "analysis"}:
             return "collector"
+        if stage == "compose":
+            return "compose"
         if stage is not None:
             return "production"
         return "full"

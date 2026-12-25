@@ -26,20 +26,42 @@ class Net:
     def __init__(self, name: str, config: dict, *, coreml_mlprogram: bool = False):
         path = str(model_path(name, config))
         wanted = ["CPUExecutionProvider"]
+        provider_candidates = [wanted]
         if config.get("providers", "auto") == "auto" and "CoreMLExecutionProvider" in ort.get_available_providers():
             if coreml_mlprogram:
-                # MLProgram+CPUAndGPU is ~3.4x faster for the swapper; other models (e.g. bisenet) abort under it.
-                wanted = [("CoreMLExecutionProvider", {"ModelFormat": "MLProgram", "MLComputeUnits": "CPUAndGPU"}),
-                          "CPUExecutionProvider"]
+                # Dual-lane Apple Silicon scheduling: lane "gpu" runs on GPU while lane "ane" runs on M-series Neural Engine.
+                lane = str(config.get("compute_lane") or "gpu").lower()
+                if lane == "ane":
+                    provider_candidates = [
+                        [("CoreMLExecutionProvider", {"ModelFormat": "MLProgram", "MLComputeUnits": "CPUAndNeuralEngine"}),
+                         "CPUExecutionProvider"],
+                        [("CoreMLExecutionProvider", {"ModelFormat": "MLProgram", "MLComputeUnits": "CPUAndGPU"}),
+                         "CPUExecutionProvider"],
+                        ["CPUExecutionProvider"],
+                    ]
+                else:
+                    provider_candidates = [
+                        [("CoreMLExecutionProvider", {"ModelFormat": "MLProgram", "MLComputeUnits": "CPUAndGPU"}),
+                         "CPUExecutionProvider"],
+                        ["CPUExecutionProvider"],
+                    ]
             else:
-                wanted = ["CoreMLExecutionProvider", "CPUExecutionProvider"]
+                provider_candidates = [["CoreMLExecutionProvider", "CPUExecutionProvider"], ["CPUExecutionProvider"]]
         options = ort.SessionOptions()
         options.log_severity_level = 3
-        try:
-            self.session = ort.InferenceSession(path, options, providers=wanted)
-        except Exception:
+        self.session = None
+        chosen = ["CPUExecutionProvider"]
+        for cand in provider_candidates:
+            try:
+                self.session = ort.InferenceSession(path, options, providers=cand)
+                chosen = cand
+                break
+            except Exception:
+                continue
+        if self.session is None:
             self.session = ort.InferenceSession(path, options, providers=["CPUExecutionProvider"])
-        self._cpu = wanted == ["CPUExecutionProvider"]
+            chosen = ["CPUExecutionProvider"]
+        self._cpu = chosen == ["CPUExecutionProvider"]
         self._path, self._options = path, options
 
     def __call__(self, feed: dict):

@@ -194,6 +194,70 @@ class LogicTests(unittest.TestCase):
             self.assertEqual(result["attempts"], 5)
             self.assertTrue(Path(result["path"]).is_file())
 
+    def test_auto_face_pool_claims_distinct_faces_and_rejects_host_similarity(self):
+        import tempfile
+        import cv2
+        from face_synthesizer import claim_or_pick_pooled_face, country_code, save_to_face_pool
+
+        self.assertEqual(country_code("墨西哥"), "MX")
+        self.assertEqual(country_code("Mexican"), "MX")
+        self.assertEqual(country_code("US"), "US")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_root = Path(tmp)
+            rng = np.random.default_rng(123)
+            host_vec = rng.normal(size=512).astype(np.float32)
+            host_vec /= np.linalg.norm(host_vec)
+
+            # Seed 1 face too similar to host + 5 orthogonal faces
+            close_img = cache_root / "close.png"
+            img_arr = np.full((64, 64, 3), 120, dtype=np.uint8)
+            cv2.imwrite(str(close_img), img_arr)
+            save_to_face_pool(
+                cache_root, country="墨西哥", gender="female", age_group_val="20s",
+                face_path=close_img, embedding=host_vec, seed=1,
+            )
+            ortho = np.eye(512, dtype=np.float32)
+            for idx in range(5):
+                f_path = cache_root / f"face_{idx}.png"
+                img = np.full((64, 64, 3), 40 + idx * 30, dtype=np.uint8)
+                cv2.imwrite(str(f_path), img)
+                # Ensure orthogonal to host_vec via Gram-Schmidt
+                v = ortho[idx] - float(np.dot(ortho[idx], host_vec)) * host_vec
+                v = (v / np.linalg.norm(v)).astype(np.float32)
+                save_to_face_pool(
+                    cache_root, country="MX", gender="female", age_group_val="20s",
+                    face_path=f_path, embedding=v, seed=100 + idx,
+                )
+
+            picked_ids = []
+            for ordinal in range(1, 6):
+                hit, _ = claim_or_pick_pooled_face(
+                    cache_root, claim_scope="task_person_g1", claim_tag=f"ord_{ordinal:02d}_primary",
+                    country="MX", gender="female", age_group_val="20s", seed=1000 + ordinal,
+                    host_embedding=host_vec, base_exclude=[], max_host_similarity=0.35, dedup_similarity=0.55,
+                )
+                self.assertIsNotNone(hit)
+                self.assertTrue(hit["pool_hit"])
+                self.assertEqual(hit["attempts"], 0)
+                picked_ids.append(hit["pool_entry_id"])
+            self.assertEqual(len(set(picked_ids)), 5)
+
+            # 6th ordinal has exhausted all 5 non-host faces -> returns None cleanly so mflux synthesizes a fresh 6th face
+            miss, excl = claim_or_pick_pooled_face(
+                cache_root, claim_scope="task_person_g1", claim_tag="ord_06_primary",
+                country="MX", gender="female", age_group_val="20s", seed=1006,
+                host_embedding=host_vec, base_exclude=[], max_host_similarity=0.35, dedup_similarity=0.55,
+            )
+            self.assertIsNone(miss)
+            self.assertEqual(len(excl), 5)
+
+    def test_compute_lane_config_validation(self):
+        self.assertEqual(load_config(overrides={"compute_lane": "ane"})["compute_lane"], "ane")
+        self.assertEqual(load_config(overrides={"compute_lane": "gpu"})["compute_lane"], "gpu")
+        with self.assertRaises(ValueError):
+            load_config(overrides={"compute_lane": "tpu"})
+
 
 if __name__ == "__main__":
     unittest.main()

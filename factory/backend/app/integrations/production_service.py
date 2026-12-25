@@ -273,6 +273,7 @@ class ProductionService:
     # the initialization-time marker.
     jianying_cutout_only = True
     faceswap = None
+    compose_parallel_workers = 0
 
     def _history_guard(self, *, task_ids=(), batch_id=None, asset_id=None, state=None):
         try:
@@ -7439,7 +7440,7 @@ class ProductionService:
             return
         await asyncio.to_thread(self._stage_status, task_id, "analysis", "success")
         if (production.get("requested_stage") in {"collector", "analysis"}
-                or self._batch_lane(state, find(state, "batches", batch_id)) == "collector"):
+                or ("batches" in state and self._batch_lane(state, find(state, "batches", batch_id)) == "collector")):
             await asyncio.to_thread(self._task_status, task_id, "COLLECTED", "collector")
             return
         await self._checkpoint(batch_id)
@@ -7520,44 +7521,33 @@ class ProductionService:
                              and skip_records[p['id']].get('person_asset_id')==person['id'])
         first_ordinal=next((i for i in range(1,21) if i not in skipped_ordinals),None)
         refresh_after_skip=bool(skipped_ordinals)
-        for ordinal, prompt in sorted(latest.items()):
+
+        async def _prepare_background_step(ordinal, prompt):
+            nonlocal refresh_after_skip
             await self._task_checkpoint(batch_id, task_id)
-            if ordinal in skipped_ordinals:
-                continue
             if automatic_videofusion and not await asyncio.to_thread(self._videofusion_auto_composition_policy, task_id, person):
-                self._wait(task_id, "VIDEOFUSION_COMPOSITION_EVIDENCE_CHANGED", "quality", "人物审核证据已变化，已停止后续背景。")
-                return
+                return ("wait_policy", None)
             job = {"id": f"BG{ordinal:02d}", "prompt": prompt["prompt"], "negative_prompt": prompt["negative_prompt"], "scene": prompt["scene_type"]}
             background = self._asset(task_id, "background", prompt["id"])
             if not background:
                 if refresh_after_skip:
-                    refresh_after_skip=False
-                    wait=await self._repair_rpa_dependency(task_id,active_batch_id=batch_id)
+                    refresh_after_skip = False
+                    wait = await self._repair_rpa_dependency(task_id, active_batch_id=batch_id)
                     if wait:
-                        self._wait_external(task_id,'background',{**wait,'error_code':'DEPENDENCY_NOT_READY'},prompt['id'])
-                        try:
-                            await asyncio.to_thread(self._remember_background_dependency,task_id)
-                        except (HTTPException,OSError,ValueError,KeyError,TypeError):
-                            pass
-                        return
+                        return ("wait_rpa_dep", {**wait, "error_code": "DEPENDENCY_NOT_READY"})
                 outcome = await self._video_stage(batch_id, task_id, "background", {**context, "job": job}, prompt=prompt)
                 if not outcome or outcome["status"] != "READY":
                     if outcome and (outcome.get("status") in {"WAITING_MANUAL", "WAITING_REVIEW", "UNKNOWN", "NOT_CONNECTED"}
                             or self._external_wait_code(outcome) in EXTERNAL_WAIT_ERRORS):
-                        self._wait_external(task_id, "background", outcome, prompt["id"])
-                        return
-                    if ordinal == 1:
-                        self._hold_first_composition(task_id, "background", prompt, outcome)
-                    else:
-                        self._sequence_failure(task_id, ordinal, prompt, 'background', outcome)
-                    return
+                        return ("wait_external_bg", outcome)
+                    return ("bg_failed", outcome)
                 background = self._asset(task_id, "background", prompt["id"])
             if background is None:
-                if ordinal == 1:
-                    self._hold_first_composition(task_id, "background", prompt, {"error_code": "BACKGROUND_ASSET_NOT_VERIFIED"})
-                else:
-                    self._sequence_failure(task_id, ordinal, prompt, 'background', {'error_code':'BACKGROUND_ASSET_NOT_VERIFIED'})
-                return
+                return ("bg_failed", {"error_code": "BACKGROUND_ASSET_NOT_VERIFIED"})
+            return ("ok", (job, background))
+
+        async def _execute_compose_step(ordinal, prompt, job, background):
+            await self._task_checkpoint(batch_id, task_id)
             composition = self._asset(task_id, "compose", prompt["id"], person=person, background=background)
             rendered = composition is None or (requested == "compose" and not automatic_videofusion)
             if rendered:
@@ -7567,67 +7557,188 @@ class ProductionService:
                     compose_context["faceswap"] = self.faceswap.build_compose_payload(find(live_state, "tasks", task_id), person, prompt, state=live_state)
                 outcome = await self._video_stage(batch_id, task_id, "compose", compose_context, prompt=prompt)
                 if not outcome or outcome["status"] != "READY":
-                    if ordinal == 1:
-                        self._hold_first_composition(task_id, "compose", prompt, outcome)
-                    else:
-                        self._sequence_failure(task_id, ordinal, prompt, 'compose', outcome)
-                    return
+                    return ("compose_failed", outcome)
                 composition = self._asset(task_id, "compose", prompt["id"], person=person, background=background)
-            if composition:
-                quality = self._resolved_person_quality(task_id, person)
-                if quality is None and not automatic_videofusion:
-                    quality = await self._quality(batch_id, task_id, person, composition)
-                quality_accepted = (await asyncio.to_thread(self._videofusion_person_quality_accepted, task_id, person, quality)
-                                    if automatic_videofusion else self._composition_person_quality_accepted(task_id, person, quality))
-                if not quality_accepted:
-                    if ordinal == 1:
-                        self._hold_first_composition(task_id, "quality", prompt, {"error_code": "FIRST_COMPOSITION_QUALITY_NOT_PASS"})
-                    else:
-                        self._wait(task_id, 'COMPOSITION_PERSON_QUALITY_NOT_PASS', 'quality', f'BG{ordinal:02d} 人物质量未通过；保留已有文件并停止后续背景。')
-                    return
-                handoff = task.get('context', {}).get('production', {}).get('ai_person_handoff', {})
-                if handoff:
-                    # A stale Factory AI handoff can coexist with a newer,
-                    # verified Jianying person.  Preserve it for audit but
-                    # never route current composition work through its old
-                    # service or quality dispatcher.
-                    await asyncio.to_thread(
-                        self._retire_legacy_cutout_receipt,
-                        task_id,
-                        "LEGACY_CUTOUT_COMPOSITION_HANDOFF_RETIRED",
-                    )
-                if not automatic_videofusion:
-                    self._ensure_composition_review(task_id, composition)
-                if ordinal == first_ordinal:
-                    try:
-                        await asyncio.to_thread(self._first_composition_checkpoint, task_id, source, person, background, composition, quality)
-                    except (OSError, ValueError, KeyError) as exc:
-                        self._hold_first_composition(task_id, "compose", prompt, {"error_code": "FIRST_COMPOSITION_NOT_VERIFIED", "error_type": type(exc).__name__})
-                        return
-                    if automatic_videofusion and not await asyncio.to_thread(self._videofusion_first_composition_verified, task_id, person):
-                        self._hold_first_composition(task_id, "quality", prompt, {"error_code": "VIDEOFUSION_COMPOSITION_EVIDENCE_CHANGED"})
-                        return
-                    if not automatic_videofusion and not self._first_review_approved(task_id, person):
-                        self._wait(task_id, "FIRST_COMPOSITION_REVIEW_REQUIRED", "review", "首条真实成片已保存；请验收，批准后自动生成并合成背景02–20")
-                        await self.event(task_id, "review", "首条真实成片已保存；等待人工审核后才扩展同一母资产的背景02–20", status="WAITING_REVIEW")
-                        return
-                completed.append(ordinal)
-                row = {'ordinal':ordinal, 'prompt_id':prompt['id'],
-                    'background_id':background['id'], 'background_sha256':background['sha256'],
-                    'composition_id':composition['id'], 'composition_sha256':composition['sha256']}
-                if automatic_videofusion:
-                    try:
-                        row["manifest_sha256"] = await asyncio.to_thread(self._verified_composition_manifest, task, source, person, background, composition)
-                    except (OSError, ValueError, KeyError, TypeError, HTTPException):
-                        self._sequence_failure(task_id, ordinal, prompt, "compose", {"error_code": "COMPOSITION_MANIFEST_NOT_VERIFIED"})
-                        return
-                serial_evidence.append(row)
-            else:
-                if ordinal == 1:
-                    self._hold_first_composition(task_id, "compose", prompt, {"error_code": "COMPOSITION_ASSET_NOT_VERIFIED"})
-                else:
-                    self._sequence_failure(task_id, ordinal, prompt, 'compose', {'error_code':'COMPOSITION_ASSET_NOT_VERIFIED'})
+            if not composition:
+                return ("compose_failed", {"error_code": "COMPOSITION_ASSET_NOT_VERIFIED"})
+            quality = self._resolved_person_quality(task_id, person)
+            if quality is None and not automatic_videofusion:
+                quality = await self._quality(batch_id, task_id, person, composition)
+            quality_accepted = (await asyncio.to_thread(self._videofusion_person_quality_accepted, task_id, person, quality)
+                                if automatic_videofusion else self._composition_person_quality_accepted(task_id, person, quality))
+            if not quality_accepted:
+                return ("quality_failed", {"error_code": "FIRST_COMPOSITION_QUALITY_NOT_PASS"})
+            handoff = task.get('context', {}).get('production', {}).get('ai_person_handoff', {})
+            if handoff:
+                # A stale Factory AI handoff can coexist with a newer,
+                # verified Jianying person.  Preserve it for audit but
+                # never route current composition work through its old
+                # service or quality dispatcher.
+                await asyncio.to_thread(
+                    self._retire_legacy_cutout_receipt,
+                    task_id,
+                    "LEGACY_CUTOUT_COMPOSITION_HANDOFF_RETIRED",
+                )
+            if not automatic_videofusion:
+                self._ensure_composition_review(task_id, composition)
+            if ordinal == first_ordinal:
+                try:
+                    await asyncio.to_thread(self._first_composition_checkpoint, task_id, source, person, background, composition, quality)
+                except (OSError, ValueError, KeyError) as exc:
+                    return ("first_checkpoint_failed", {"error_code": "FIRST_COMPOSITION_NOT_VERIFIED", "error_type": type(exc).__name__})
+                if automatic_videofusion and not await asyncio.to_thread(self._videofusion_first_composition_verified, task_id, person):
+                    return ("first_policy_changed", {"error_code": "VIDEOFUSION_COMPOSITION_EVIDENCE_CHANGED"})
+                if not automatic_videofusion and not self._first_review_approved(task_id, person):
+                    return ("first_human_review_wait", None)
+            row = {'ordinal': ordinal, 'prompt_id': prompt['id'],
+                   'background_id': background['id'], 'background_sha256': background['sha256'],
+                   'composition_id': composition['id'], 'composition_sha256': composition['sha256']}
+            if automatic_videofusion:
+                try:
+                    row["manifest_sha256"] = await asyncio.to_thread(self._verified_composition_manifest, task, source, person, background, composition)
+                except (OSError, ValueError, KeyError, TypeError, HTTPException):
+                    return ("manifest_failed", {"error_code": "COMPOSITION_MANIFEST_NOT_VERIFIED"})
+            return ("ok", row)
+
+        async def _apply_ordinal_error(ordinal, kind, prompt, outcome):
+            if kind == "wait_policy":
+                self._wait(task_id, "VIDEOFUSION_COMPOSITION_EVIDENCE_CHANGED", "quality", "人物审核证据已变化，已停止后续背景。")
                 return
+            if kind == "wait_rpa_dep":
+                self._wait_external(task_id, 'background', outcome, prompt['id'])
+                try:
+                    await asyncio.to_thread(self._remember_background_dependency, task_id)
+                except (HTTPException, OSError, ValueError, KeyError, TypeError):
+                    pass
+                return
+            if kind == "wait_external_bg":
+                self._wait_external(task_id, "background", outcome, prompt["id"])
+                return
+            if kind == "bg_failed":
+                if ordinal == 1:
+                    self._hold_first_composition(task_id, "background", prompt, outcome)
+                else:
+                    self._sequence_failure(task_id, ordinal, prompt, 'background', outcome)
+                return
+            if kind == "compose_failed":
+                if ordinal == 1:
+                    self._hold_first_composition(task_id, "compose", prompt, outcome)
+                else:
+                    self._sequence_failure(task_id, ordinal, prompt, 'compose', outcome)
+                return
+            if kind == "quality_failed":
+                if ordinal == 1:
+                    self._hold_first_composition(task_id, "quality", prompt, outcome)
+                else:
+                    self._wait(task_id, 'COMPOSITION_PERSON_QUALITY_NOT_PASS', 'quality', f'BG{ordinal:02d} 人物质量未通过；保留已有文件并停止后续背景。')
+                return
+            if kind == "first_checkpoint_failed":
+                self._hold_first_composition(task_id, "compose", prompt, outcome)
+                return
+            if kind == "first_policy_changed":
+                self._hold_first_composition(task_id, "quality", prompt, outcome)
+                return
+            if kind == "first_human_review_wait":
+                self._wait(task_id, "FIRST_COMPOSITION_REVIEW_REQUIRED", "review", "首条真实成片已保存；请验收，批准后自动生成并合成背景02–20")
+                await self.event(task_id, "review", "首条真实成片已保存；等待人工审核后才扩展同一母资产的背景02–20", status="WAITING_REVIEW")
+                return
+            if kind == "manifest_failed":
+                self._sequence_failure(task_id, ordinal, prompt, "compose", outcome)
+
+        active_ordinals = [i for i in sorted(latest) if i not in skipped_ordinals]
+        if active_ordinals:
+            # Gate 1: first_ordinal MUST always complete and pass verification strictly sequentially before expanding ordinals 2..20.
+            first_ord = active_ordinals[0]
+            first_prompt = latest[first_ord]
+            bg_status, bg_payload = await _prepare_background_step(first_ord, first_prompt)
+            if bg_status != "ok":
+                await _apply_ordinal_error(first_ord, bg_status, first_prompt, bg_payload)
+                return
+            first_job, first_bg = bg_payload
+            comp_status, comp_payload = await _execute_compose_step(first_ord, first_prompt, first_job, first_bg)
+            if comp_status != "ok":
+                await _apply_ordinal_error(first_ord, comp_status, first_prompt, comp_payload)
+                return
+            completed.append(first_ord)
+            serial_evidence.append(comp_payload)
+
+        remaining_ordinals = active_ordinals[1:]
+        faceswap_active = bool(self.faceswap is not None and self.faceswap.is_enabled())
+        configured_workers = int(getattr(self, "compose_parallel_workers", 0) or 0)
+        compose_workers = configured_workers if configured_workers > 0 else (
+            2 if (automatic_videofusion and faceswap_active) else 1
+        )
+
+        if compose_workers <= 1 or len(remaining_ordinals) <= 1:
+            for ordinal in remaining_ordinals:
+                prompt = latest[ordinal]
+                bg_status, bg_payload = await _prepare_background_step(ordinal, prompt)
+                if bg_status != "ok":
+                    await _apply_ordinal_error(ordinal, bg_status, prompt, bg_payload)
+                    return
+                job, background = bg_payload
+                comp_status, comp_payload = await _execute_compose_step(ordinal, prompt, job, background)
+                if comp_status != "ok":
+                    await _apply_ordinal_error(ordinal, comp_status, prompt, comp_payload)
+                    return
+                completed.append(ordinal)
+                serial_evidence.append(comp_payload)
+        else:
+            # Plan B Pipelined Mode: 1 single-stream background RPA prefetch producer + N local compose workers (GPU lane 0 + ANE lane 1).
+            ready_queue: asyncio.Queue = asyncio.Queue()
+            stop_pipeline = asyncio.Event()
+            pipeline_errors: list[tuple[int, str, dict, object]] = []
+            completed_rows: dict[int, dict] = {}
+
+            async def _bg_producer():
+                try:
+                    for ordinal in remaining_ordinals:
+                        if stop_pipeline.is_set():
+                            break
+                        prompt = latest[ordinal]
+                        bg_status, bg_payload = await _prepare_background_step(ordinal, prompt)
+                        if bg_status != "ok":
+                            pipeline_errors.append((ordinal, bg_status, prompt, bg_payload))
+                            stop_pipeline.set()
+                            break
+                        if stop_pipeline.is_set():
+                            break
+                        job, background = bg_payload
+                        ready_queue.put_nowait((ordinal, prompt, job, background))
+                finally:
+                    for _ in range(compose_workers):
+                        ready_queue.put_nowait(None)
+
+            async def _compose_consumer():
+                while True:
+                    item = await ready_queue.get()
+                    if item is None:
+                        break
+                    if stop_pipeline.is_set():
+                        continue
+                    ordinal, prompt, job, background = item
+                    comp_status, comp_payload = await _execute_compose_step(ordinal, prompt, job, background)
+                    if comp_status != "ok":
+                        pipeline_errors.append((ordinal, comp_status, prompt, comp_payload))
+                        stop_pipeline.set()
+                        continue
+                    completed_rows[ordinal] = comp_payload
+
+            tasks = [
+                asyncio.create_task(_bg_producer()),
+                *(asyncio.create_task(_compose_consumer()) for _ in range(compose_workers)),
+            ]
+            results_or_excs = await asyncio.gather(*tasks, return_exceptions=True)
+            for res in results_or_excs:
+                if isinstance(res, BaseException):
+                    raise res
+            if pipeline_errors:
+                err_ord, err_kind, err_prompt, err_outcome = min(pipeline_errors, key=lambda entry: entry[0])
+                await _apply_ordinal_error(err_ord, err_kind, err_prompt, err_outcome)
+                return
+            for ord_num in sorted(completed_rows):
+                completed.append(ord_num)
+                serial_evidence.append(completed_rows[ord_num])
         if completed != [i for i in range(1,21) if i not in skipped_ordinals]:
             self._task_failure(task_id, 'BACKGROUND_SEQUENCE_INCOMPLETE', '尚未核验全部 20 个背景成片；保留已完成结果')
             return

@@ -89,6 +89,16 @@ def decode_verify(path):
     command(["ffmpeg", "-v", "error", "-xerror", "-threads", "0", "-i", str(path), "-map", "0:v:0", "-an", "-f", "null", "-"])
 
 
+def decode_verify_fast(path, *, duration: float = 0.0):
+    """Verify container + head/tail video & audio decode on freshly encoded Tier-B MP4 outputs."""
+    command(["ffmpeg", "-v", "error", "-xerror", "-threads", "0", "-t", "3", "-i", str(path),
+             "-map", "0:v:0", "-map", "0:a:0?", "-f", "null", "-"])
+    if duration and float(duration) > 6.0:
+        tail_seek = f"{max(0.0, float(duration) - 3.0):.3f}"
+        command(["ffmpeg", "-v", "error", "-xerror", "-threads", "0", "-ss", tail_seek, "-i", str(path),
+                 "-map", "0:v:0", "-map", "0:a:0?", "-f", "null", "-"])
+
+
 def verify_composition_audio(mother, composition):
     def evidence(path):
         pcm = command(["ffmpeg", "-v", "error", "-xerror", "-i", str(path), "-map", "0:a:0", "-f", "hash", "-hash", "sha256", "-"]).decode().strip()

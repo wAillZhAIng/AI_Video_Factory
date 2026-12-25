@@ -15,6 +15,8 @@ DEFAULTS = {
     "face_retries": 6, "crf": 18, "swap_passes": 2,
     "frame_stride_60fps": 2, "color_match_strength": 0.65,
     "max_host_similarity": 0.35, "library_dedup_similarity": 0.55,
+    "compute_lane": "gpu", "auto_face_pool_enabled": True,
+    "fg30_cache_enabled": True, "fg30_cache_max_entries": 4,
 }
 
 
@@ -26,6 +28,8 @@ def load_config(path: str | Path | None = None, overrides: dict | None = None) -
     config.update({k: v for k, v in (overrides or {}).items() if k in DEFAULTS and v is not None})
     if config["multi_host_mode"] not in {"primary_only", "swap_top_two"}:
         raise ValueError("invalid multi_host_mode")
+    if config["compute_lane"] not in {"gpu", "ane"}:
+        raise ValueError("invalid compute_lane")
     if not 0 <= float(config["enhancer_blend"]) <= 1:
         raise ValueError("invalid enhancer_blend")
     if not 0 <= float(config["color_match_strength"]) <= 1:

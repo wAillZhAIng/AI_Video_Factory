@@ -1,10 +1,17 @@
 """Generate diverse frontal target faces or verify manually uploaded library portraits."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+import fcntl
+import hashlib
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path
 
 import cv2
@@ -56,6 +63,269 @@ def nationality(country: str) -> str:
         if upper == code or upper == name.upper() or text in aliases:
             return name
     return ""
+
+
+def country_code(country: str) -> str:
+    text = (country or "").strip()
+    if not text:
+        return "GLOBAL"
+    upper = text.upper()
+    for code, (name, aliases, _) in PROFILES.items():
+        if upper == code or upper == name.upper() or text in aliases:
+            return code
+    cleaned = re.sub(r"[^A-Z0-9]+", "", upper)
+    return cleaned[:12] if cleaned else "GLOBAL"
+
+
+@contextmanager
+def _flock_exclusive(lock_path: Path):
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+", encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _sha256_bytes(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def pool_bucket_dir(cache_root: Path, country: str, gender: str, group: str) -> Path:
+    cc = country_code(country)
+    g = gender if gender in {"female", "male"} else "female"
+    ag = group.replace("+", "plus") if group in {"20s", "30s", "40s+"} else "20s"
+    return Path(cache_root) / "auto_face_pool" / f"{cc}_{g}_{ag}"
+
+
+def _save_entry_unlocked(
+    bucket_dir: Path,
+    *,
+    country: str,
+    gender: str,
+    age_group_val: str,
+    face_path: Path,
+    embedding: np.ndarray,
+    seed: int | None = None,
+    prompt: str = "",
+    source: str = "mflux",
+    max_entries: int = 80,
+) -> dict | None:
+    if not face_path.is_file():
+        return None
+    emb = np.asarray(embedding, dtype=np.float32).reshape(-1)
+    norm = float(np.linalg.norm(emb))
+    if emb.shape != (512,) or norm <= 1e-6:
+        return None
+    emb = (emb / norm).astype(np.float32)
+    face_sha = _sha256_bytes(face_path)
+    entry_id = face_sha[:16]
+    entry_dir = bucket_dir / entry_id
+    if (entry_dir / "face.png").is_file() and (entry_dir / "embedding.npy").is_file():
+        return {"entry_id": entry_id, "face_sha256": face_sha, "dir": str(entry_dir), "already_exists": True}
+    bucket_dir.mkdir(parents=True, exist_ok=True)
+    existing_dirs = [d for d in bucket_dir.iterdir() if d.is_dir() and not d.name.startswith(".")]
+    if len(existing_dirs) >= max_entries:
+        return None
+    with tempfile.TemporaryDirectory(prefix=f".{entry_id}.", dir=bucket_dir) as staging:
+        sdir = Path(staging)
+        shutil.copyfile(face_path, sdir / "face.png")
+        np.save(str(sdir / "embedding.npy"), emb)
+        meta = {
+            "schema": "faceswap.auto_pool_entry.v1",
+            "entry_id": entry_id,
+            "face_sha256": face_sha,
+            "country_code": country_code(country),
+            "gender": gender,
+            "age_group": age_group_val,
+            "seed": seed,
+            "prompt": prompt,
+            "source": source,
+            "created_at": round(time.time(), 3),
+        }
+        (sdir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        if entry_dir.exists():
+            shutil.rmtree(entry_dir, ignore_errors=True)
+        sdir.rename(entry_dir)
+    return {"entry_id": entry_id, "face_sha256": face_sha, "dir": str(entry_dir), "already_exists": False}
+
+
+def save_to_face_pool(
+    cache_root: Path,
+    *,
+    country: str,
+    gender: str,
+    age_group_val: str,
+    face_path: Path,
+    embedding: np.ndarray,
+    seed: int | None = None,
+    prompt: str = "",
+    source: str = "mflux",
+    max_entries: int = 80,
+) -> dict | None:
+    pool_root = Path(cache_root) / "auto_face_pool"
+    with _flock_exclusive(pool_root / ".pool.lock"):
+        bucket = pool_bucket_dir(cache_root, country, gender, age_group_val)
+        return _save_entry_unlocked(
+            bucket,
+            country=country,
+            gender=gender,
+            age_group_val=age_group_val,
+            face_path=face_path,
+            embedding=embedding,
+            seed=seed,
+            prompt=prompt,
+            source=source,
+            max_entries=max_entries,
+        )
+
+
+def _prune_stale_claims_unlocked(claimed_root: Path, max_age_s: float = 86400.0) -> None:
+    if not claimed_root.is_dir():
+        return
+    cutoff = time.time() - max_age_s
+    for d in claimed_root.iterdir():
+        if not d.is_dir():
+            continue
+        try:
+            if d.stat().st_mtime < cutoff:
+                shutil.rmtree(d, ignore_errors=True)
+        except OSError:
+            pass
+
+
+def claim_or_pick_pooled_face(
+    cache_root: Path,
+    *,
+    claim_scope: str,
+    claim_tag: str,
+    country: str,
+    gender: str,
+    age_group_val: str,
+    seed: int,
+    host_embedding: np.ndarray | None,
+    base_exclude: list[np.ndarray],
+    max_host_similarity: float = 0.35,
+    dedup_similarity: float = 0.55,
+    allow_pool: bool = True,
+) -> tuple[dict | None, list[np.ndarray]]:
+    """Atomically load sibling ordinal claims and try picking a distinct cached face in ~5ms."""
+    pool_root = Path(cache_root) / "auto_face_pool"
+    claimed_root = pool_root / ".claimed"
+    scope_dir = claimed_root / claim_scope
+    with _flock_exclusive(pool_root / ".pool.lock"):
+        full_exclude = list(base_exclude)
+        if scope_dir.is_dir():
+            for npy_file in sorted(scope_dir.glob("*.npy")):
+                if npy_file.stem == claim_tag:
+                    continue
+                try:
+                    vec = np.load(str(npy_file)).astype(np.float32).reshape(-1)
+                    if vec.shape == (512,):
+                        full_exclude.append(vec)
+                except (OSError, ValueError):
+                    continue
+        if not allow_pool:
+            return None, full_exclude
+
+        bucket_candidates = [pool_bucket_dir(cache_root, country, gender, age_group_val)]
+        if age_group_val in {"20s", "30s"}:
+            sibling_age = "30s" if age_group_val == "20s" else "20s"
+            bucket_candidates.append(pool_bucket_dir(cache_root, country, gender, sibling_age))
+
+        rng = np.random.default_rng(abs(int(seed)) % (2**31 - 1))
+        for bucket in bucket_candidates:
+            if not bucket.is_dir():
+                continue
+            entries = sorted(
+                (d for d in bucket.iterdir() if d.is_dir() and not d.name.startswith(".")),
+                key=lambda p: p.name,
+            )
+            if not entries:
+                continue
+            order = rng.permutation(len(entries))
+            for idx in order:
+                edir = entries[int(idx)]
+                face_png = edir / "face.png"
+                emb_npy = edir / "embedding.npy"
+                if not face_png.is_file() or not emb_npy.is_file():
+                    continue
+                try:
+                    emb = np.load(str(emb_npy)).astype(np.float32).reshape(-1)
+                except (OSError, ValueError):
+                    continue
+                norm = float(np.linalg.norm(emb))
+                if emb.shape != (512,) or norm <= 1e-6:
+                    continue
+                emb = (emb / norm).astype(np.float32)
+                diverse, score = passes_similarity(
+                    emb,
+                    host_embedding=host_embedding,
+                    exclude_embeddings=full_exclude,
+                    max_host_similarity=max_host_similarity,
+                    dedup_similarity=dedup_similarity,
+                )
+                if not diverse:
+                    continue
+                meta = {}
+                meta_file = edir / "meta.json"
+                if meta_file.is_file():
+                    try:
+                        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        meta = {}
+                scope_dir.mkdir(parents=True, exist_ok=True)
+                np.save(str(scope_dir / f"{claim_tag}.npy"), emb)
+                return {
+                    "path": str(face_png),
+                    "seed": int(meta.get("seed") or seed),
+                    "prompt": str(meta.get("prompt") or "auto_face_pool"),
+                    "attempts": 0,
+                    "pool_hit": True,
+                    "pool_entry_id": edir.name,
+                    "embedding": emb,
+                    "max_similarity": round(float(score), 4),
+                }, full_exclude
+        return None, full_exclude
+
+
+def commit_synthesized_face_claim(
+    cache_root: Path,
+    *,
+    claim_scope: str,
+    claim_tag: str,
+    country: str,
+    gender: str,
+    age_group_val: str,
+    candidate: dict,
+    save_pool: bool = True,
+) -> None:
+    pool_root = Path(cache_root) / "auto_face_pool"
+    claimed_root = pool_root / ".claimed"
+    scope_dir = claimed_root / claim_scope
+    with _flock_exclusive(pool_root / ".pool.lock"):
+        _prune_stale_claims_unlocked(claimed_root)
+        scope_dir.mkdir(parents=True, exist_ok=True)
+        emb = np.asarray(candidate["embedding"], dtype=np.float32).reshape(-1)
+        np.save(str(scope_dir / f"{claim_tag}.npy"), emb)
+        if save_pool and candidate.get("path"):
+            bucket = pool_bucket_dir(cache_root, country, gender, age_group_val)
+            _save_entry_unlocked(
+                bucket,
+                country=country,
+                gender=gender,
+                age_group_val=age_group_val,
+                face_path=Path(candidate["path"]),
+                embedding=emb,
+                seed=candidate.get("seed"),
+                prompt=str(candidate.get("prompt") or ""),
+                source="mflux",
+            )
 
 
 def descriptor(country: str) -> str:
@@ -221,7 +491,27 @@ def passes_similarity(embedding: np.ndarray, *, host_embedding: np.ndarray | Non
 def synthesize(config: dict, country: str, gender: str, bucket_group: str, seed: int, workdir: Path,
                detector: Detector, embedder: Embedder, attributes: Attributes,
                *, host_embedding: np.ndarray | None = None, exclude_embeddings: list[np.ndarray] | None = None,
-               style_prompt: str = "") -> dict:
+               style_prompt: str = "", mflux_lock_path: Path | None = None) -> dict:
+    if mflux_lock_path is not None and generate_image is _DEFAULT_GENERATE_IMAGE:
+        with _flock_exclusive(Path(mflux_lock_path)):
+            return _synthesize_impl(
+                config, country, gender, bucket_group, seed, workdir,
+                detector, embedder, attributes,
+                host_embedding=host_embedding, exclude_embeddings=exclude_embeddings,
+                style_prompt=style_prompt,
+            )
+    return _synthesize_impl(
+        config, country, gender, bucket_group, seed, workdir,
+        detector, embedder, attributes,
+        host_embedding=host_embedding, exclude_embeddings=exclude_embeddings,
+        style_prompt=style_prompt,
+    )
+
+
+def _synthesize_impl(config: dict, country: str, gender: str, bucket_group: str, seed: int, workdir: Path,
+                     detector: Detector, embedder: Embedder, attributes: Attributes,
+                     *, host_embedding: np.ndarray | None = None, exclude_embeddings: list[np.ndarray] | None = None,
+                     style_prompt: str = "") -> dict:
     last = "not_run"
     max_host = float(config.get("max_host_similarity", 0.35))
     dedup_sim = float(config.get("library_dedup_similarity", 0.55))

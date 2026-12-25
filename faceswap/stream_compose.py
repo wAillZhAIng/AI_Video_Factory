@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import functools
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -35,7 +37,11 @@ from core import (  # noqa: E402
     lab_match,
 )
 from audio_reconstructor import reconstruct_audio_and_subtitles  # noqa: E402
-from face_synthesizer import synthesize  # noqa: E402
+from face_synthesizer import (  # noqa: E402
+    claim_or_pick_pooled_face,
+    commit_synthesized_face_claim,
+    synthesize,
+)
 from models import missing  # noqa: E402
 from video_variations import (  # noqa: E402
     TARGET_FPS,
@@ -397,7 +403,114 @@ def ensure_analysis_cache(
     return meta, arrays, False
 
 
-def resolve_target_faces(request: dict, meta: dict, refs: np.ndarray, config: dict, work_dir: Path) -> list[dict]:
+def _fg30_cache_key(rgb_sha256: str, alpha_sha256: str, width: int, height: int, target_fps: float) -> str:
+    raw = f"fg30.v1:{rgb_sha256}:{alpha_sha256}:{width}x{height}:{round(float(target_fps), 3)}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+def _prune_fg30_cache(fg_root: Path, keep_key: str, max_entries: int) -> None:
+    if max_entries < 1 or not fg_root.is_dir():
+        return
+    dirs = []
+    for item in fg_root.iterdir():
+        if not item.is_dir() or item.name.startswith(".") or item.name == keep_key:
+            continue
+        meta_file = item / "meta.json"
+        try:
+            ts = meta_file.stat().st_mtime if meta_file.is_file() else item.stat().st_mtime
+            dirs.append((ts, item))
+        except OSError:
+            continue
+    dirs.sort(key=lambda pair: pair[0], reverse=True)
+    for _, old_dir in dirs[max(0, max_entries - 1):]:
+        shutil.rmtree(old_dir, ignore_errors=True)
+
+
+def ensure_fg30_cache(
+    rgb_path: Path,
+    rgb_sha256: str,
+    alpha_path: Path,
+    alpha_sha256: str,
+    width: int,
+    height: int,
+    target_fps: float,
+    cache_root: Path,
+    *,
+    max_entries: int = 4,
+    ffmpeg: str = "ffmpeg",
+) -> tuple[Path, Path, bool]:
+    """Transcode multi-GB 60fps 16-bit FFV1 RGB+Alpha once per person into fast 30fps streams."""
+    fg_root = cache_root / "fg30_cache"
+    fg_root.mkdir(parents=True, exist_ok=True)
+    key = _fg30_cache_key(rgb_sha256, alpha_sha256, width, height, target_fps)
+    cache_dir = fg_root / key
+    rgb_cached = cache_dir / "rgb_30fps.mp4"
+    alpha_cached = cache_dir / "alpha_30fps.mkv"
+    meta_path = cache_dir / "meta.json"
+    lock_path = fg_root / f".{key}.lock"
+    with lock_path.open("a+", encoding="utf-8") as lock_handle:
+        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+        try:
+            if rgb_cached.is_file() and alpha_cached.is_file() and meta_path.is_file():
+                try:
+                    os.utime(meta_path, None)
+                except OSError:
+                    pass
+                return rgb_cached, alpha_cached, True
+
+            with tempfile.TemporaryDirectory(prefix=f".{key}.", dir=fg_root) as staging:
+                sdir = Path(staging)
+                tmp_rgb = sdir / "rgb_30fps.mp4"
+                tmp_alpha = sdir / "alpha_30fps.mkv"
+                rgb_cmd = [
+                    str(ffmpeg), "-hide_banner", "-loglevel", "error", "-y", "-threads", "0",
+                    "-i", str(rgb_path), "-an", "-vf", f"fps={target_fps:.6g}",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "10", "-pix_fmt", "yuv420p",
+                    str(tmp_rgb),
+                ]
+                alpha_cmd = [
+                    str(ffmpeg), "-hide_banner", "-loglevel", "error", "-y", "-threads", "0",
+                    "-i", str(alpha_path), "-an",
+                    "-vf", f"fps={target_fps:.6g},scale=in_range=full:out_range=full,format=gray",
+                    "-c:v", "ffv1", "-level", "1", "-pix_fmt", "gray",
+                    str(tmp_alpha),
+                ]
+                p_rgb = subprocess.Popen(rgb_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                p_alpha = subprocess.Popen(alpha_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                rgb_err = p_rgb.stderr.read().decode(errors="replace") if p_rgb.stderr else ""
+                alpha_err = p_alpha.stderr.read().decode(errors="replace") if p_alpha.stderr else ""
+                rc_rgb, rc_alpha = p_rgb.wait(), p_alpha.wait()
+                if rc_rgb or not tmp_rgb.is_file() or tmp_rgb.stat().st_size == 0:
+                    raise RuntimeError("FACESWAP_FG30_RGB_CACHE_FAILED:" + rgb_err[-400:])
+                if rc_alpha or not tmp_alpha.is_file() or tmp_alpha.stat().st_size == 0:
+                    raise RuntimeError("FACESWAP_FG30_ALPHA_CACHE_FAILED:" + alpha_err[-400:])
+                (sdir / "meta.json").write_text(json.dumps({
+                    "schema": "faceswap.fg30_cache.v1",
+                    "rgb_sha256": rgb_sha256,
+                    "alpha_sha256": alpha_sha256,
+                    "width": width,
+                    "height": height,
+                    "target_fps": target_fps,
+                    "created_at": round(time.time(), 3),
+                }, indent=2), encoding="utf-8")
+                if cache_dir.exists():
+                    shutil.rmtree(cache_dir, ignore_errors=True)
+                sdir.rename(cache_dir)
+            _prune_fg30_cache(fg_root, key, max_entries=max_entries)
+            return rgb_cached, alpha_cached, False
+        finally:
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+
+
+def resolve_target_faces(
+    request: dict,
+    meta: dict,
+    refs: np.ndarray,
+    config: dict,
+    work_dir: Path,
+    *,
+    cache_root: Path | None = None,
+) -> list[dict]:
     plan = request["face_plan"]
     mode = plan["mode"]
     out_face_png = work_dir / "target_face.png"
@@ -419,28 +532,72 @@ def resolve_target_faces(request: dict, meta: dict, refs: np.ndarray, config: di
             resolved.append({**resolved[0], "role": "second"})
         return resolved
 
-    # mode == "auto_new": generate fresh unique face(s), never reusing the Face Library.
-    detector, embedder, attributes = Detector(config), Embedder(config), Attributes(config)
+    # mode == "auto_new": reuse distinct auto_face_pool entries (~5ms) or synthesize & cache new face(s), never reusing the manual Face Library.
     exclude = []
     for item in plan.get("exclude_embedding_paths") or []:
         p = Path(item)
         if p.is_file():
             exclude.append(np.load(str(p)).astype(np.float32).reshape(-1))
+    base_seed = int(plan["seed"])
+    ordinal = int(request.get("ordinal") or 1)
+    country = str(plan.get("country") or request.get("country") or "")
+    style_prompt = str(plan.get("style_prompt") or "")
+    pool_enabled = bool(config.get("auto_face_pool_enabled", True)) and not style_prompt.strip()
+    max_host = float(config.get("max_host_similarity", 0.35))
+    dedup_sim = float(config.get("library_dedup_similarity", 0.55))
+    claim_scope = hashlib.sha256(
+        f"{request.get('task_id')}:{request.get('rgb_sha256')}:{plan.get('selection_version')}".encode("utf-8")
+    ).hexdigest()[:20]
+
+    specs = [("primary", meta["gender"], meta["age_group"], refs[0], base_seed)]
+    if len(refs) > 1 and meta.get("second_gender"):
+        specs.append(("second", meta["second_gender"], meta.get("second_age_group") or meta["age_group"], refs[1], base_seed + 1009))
+
+    models_bundle = None
     tmp = Path(tempfile.mkdtemp(prefix="auto-face-"))
     try:
-        base_seed = int(plan["seed"])
-        country = str(plan.get("country") or request.get("country") or "")
-        style_prompt = str(plan.get("style_prompt") or "")
-        specs = [("primary", meta["gender"], meta["age_group"], refs[0], base_seed)]
-        if len(refs) > 1 and meta.get("second_gender"):
-            specs.append(("second", meta["second_gender"], meta.get("second_age_group") or meta["age_group"], refs[1], base_seed + 1009))
         resolved = []
         for idx, (role, gender, grp, host_emb, s_val) in enumerate(specs):
-            gen = synthesize(
-                config, country, gender, grp, s_val, tmp / role,
-                detector, embedder, attributes,
-                host_embedding=host_emb, exclude_embeddings=exclude, style_prompt=style_prompt,
-            )
+            claim_tag = f"ord_{ordinal:02d}_{role}_{base_seed}"
+            gen = None
+            full_exclude = list(exclude)
+            if cache_root is not None:
+                gen, full_exclude = claim_or_pick_pooled_face(
+                    cache_root,
+                    claim_scope=claim_scope,
+                    claim_tag=claim_tag,
+                    country=country,
+                    gender=gender,
+                    age_group_val=grp,
+                    seed=s_val,
+                    host_embedding=host_emb,
+                    base_exclude=exclude,
+                    max_host_similarity=max_host,
+                    dedup_similarity=dedup_sim,
+                    allow_pool=pool_enabled,
+                )
+            if gen is None:
+                if models_bundle is None:
+                    models_bundle = (Detector(config), Embedder(config), Attributes(config))
+                detector, embedder, attributes = models_bundle
+                gen = synthesize(
+                    config, country, gender, grp, s_val, tmp / role,
+                    detector, embedder, attributes,
+                    host_embedding=host_emb, exclude_embeddings=full_exclude, style_prompt=style_prompt,
+                    mflux_lock_path=(cache_root / "mflux_synth.lock") if cache_root is not None else None,
+                )
+                gen["pool_hit"] = False
+                if cache_root is not None:
+                    commit_synthesized_face_claim(
+                        cache_root,
+                        claim_scope=claim_scope,
+                        claim_tag=claim_tag,
+                        country=country,
+                        gender=gender,
+                        age_group_val=grp,
+                        candidate=gen,
+                        save_pool=pool_enabled,
+                    )
             exclude.append(gen["embedding"])
             if idx == 0:
                 shutil.copyfile(gen["path"], out_face_png)
@@ -454,6 +611,7 @@ def resolve_target_faces(request: dict, meta: dict, refs: np.ndarray, config: di
                 face_saved_path = str(sec_path)
             resolved.append({
                 "role": role, "face_source": "auto_new", "face_id": None, "face_name": None,
+                "pool_hit": bool(gen.get("pool_hit")),
                 "gender": gender, "age_group": grp, "seed": gen["seed"], "attempts": gen["attempts"],
                 "prompt": gen["prompt"], "max_similarity": gen["max_similarity"],
                 "embedding": gen["embedding"], "path": face_saved_path, "sha256": face_sha,
@@ -488,14 +646,31 @@ def render_swapped_background(request: dict, config: dict) -> dict:
     render_rate = Fraction(int(round(target_fps)), 1) if dedup_v2 else source_rate
     downsample_fps = dedup_v2 and abs(source_fps - target_fps) > 0.5
 
+    fg_rgb_path = rgb_path
+    fg_alpha_path = alpha_path
+    fg30_cache_hit = False
+    use_fg30_cache = downsample_fps and bool(config.get("fg30_cache_enabled", True))
+    if use_fg30_cache:
+        fg_rgb_path, fg_alpha_path, fg30_cache_hit = ensure_fg30_cache(
+            rgb_path, request["rgb_sha256"], alpha_path, request["alpha_sha256"],
+            source_width, source_height, target_fps, cache_root,
+            max_entries=int(config.get("fg30_cache_max_entries", 4)),
+        )
+
     meta, arrays, cache_hit = ensure_analysis_cache(
-        rgb_path, request["rgb_sha256"], source_frame_count,
-        source_width, source_height, source_fps, config, cache_root,
+        fg_rgb_path if use_fg30_cache else rgb_path,
+        request["rgb_sha256"],
+        source_frame_count,
+        source_width,
+        source_height,
+        target_fps if use_fg30_cache else source_fps,
+        config,
+        cache_root,
         target_fps=target_fps if dedup_v2 else None,
     )
     frame_count = int(meta["frame_count"])
     no_face = bool(meta.get("no_face_passthrough")) or len(arrays["refs"]) == 0
-    targets = [] if no_face else resolve_target_faces(request, meta, arrays["refs"], config, work_dir)
+    targets = [] if no_face else resolve_target_faces(request, meta, arrays["refs"], config, work_dir, cache_root=cache_root)
     embeddings = [t["embedding"] for t in targets]
 
     bg_raw = cv2.imread(str(bg_path), cv2.IMREAD_COLOR)
@@ -535,14 +710,18 @@ def render_swapped_background(request: dict, config: dict) -> dict:
     occluded_arr = arrays["occluded"]
     profile_arr = arrays["profile"]
 
-    rgb_vf = f"fps={target_fps:.6g}" if downsample_fps else None
-    alpha_vf = (
-        f"fps={target_fps:.6g},scale=in_range=full:out_range=full,format=gray"
-        if downsample_fps
-        else "scale=in_range=full:out_range=full,format=gray"
-    )
-    rgb_proc = _ffmpeg_reader(rgb_path, source_width, source_height, pix_fmt="bgr24", vf=rgb_vf)
-    alpha_proc = _ffmpeg_reader(alpha_path, source_width, source_height, pix_fmt="gray", vf=alpha_vf)
+    if use_fg30_cache:
+        rgb_vf = None
+        alpha_vf = None
+    else:
+        rgb_vf = f"fps={target_fps:.6g}" if downsample_fps else None
+        alpha_vf = (
+            f"fps={target_fps:.6g},scale=in_range=full:out_range=full,format=gray"
+            if downsample_fps
+            else "scale=in_range=full:out_range=full,format=gray"
+        )
+    rgb_proc = _ffmpeg_reader(fg_rgb_path, source_width, source_height, pix_fmt="bgr24", vf=rgb_vf)
+    alpha_proc = _ffmpeg_reader(fg_alpha_path, source_width, source_height, pix_fmt="gray", vf=alpha_vf)
 
     pass1_output = (work_dir / "visual_30fps.mp4") if dedup_v2 else output_path
     use_vt = _supports_videotoolbox()
@@ -698,7 +877,10 @@ def render_swapped_background(request: dict, config: dict) -> dict:
         "ordinal": request.get("ordinal"),
         "analysis_cache_key": meta["cache_key"],
         "analysis_cache_hit": cache_hit,
+        "fg30_cache_hit": fg30_cache_hit,
+        "compute_lane": config.get("compute_lane", "gpu"),
         "face_source": primary_target["face_source"],
+        "face_pool_hit": bool(primary_target.get("pool_hit")),
         "face_id": primary_target.get("face_id"),
         "face_name": primary_target.get("face_name"),
         "target_face_path": primary_target["path"],

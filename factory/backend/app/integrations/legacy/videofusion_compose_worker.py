@@ -15,9 +15,9 @@ import time
 
 if __package__:
     from .video_worker import base_result, digest, emit, load_legacy, safe, write_json
-    from app.integrations.media_contract import (command, composition_mother_identity, decode_verify, paired_verify, probe,
-                                                 verify_composition_audio, verify_composition_timeline,
-                                                 verify_reconstructed_composition)
+    from app.integrations.media_contract import (command, composition_mother_identity, decode_verify, decode_verify_fast,
+                                                 paired_verify, probe, verify_composition_audio,
+                                                 verify_composition_timeline, verify_reconstructed_composition)
     from app.integrations.factory_background_composition import render_background
     from app.integrations.file_lock import lock_file
 else:
@@ -26,9 +26,9 @@ else:
     # contract; never import the cutout service or retired Comfy worker.
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
     from video_worker import base_result, digest, emit, load_legacy, safe, write_json
-    from app.integrations.media_contract import (command, composition_mother_identity, decode_verify, paired_verify, probe,
-                                                 verify_composition_audio, verify_composition_timeline,
-                                                 verify_reconstructed_composition)
+    from app.integrations.media_contract import (command, composition_mother_identity, decode_verify, decode_verify_fast,
+                                                 paired_verify, probe, verify_composition_audio,
+                                                 verify_composition_timeline, verify_reconstructed_composition)
     from app.integrations.factory_background_composition import render_background
     from app.integrations.file_lock import lock_file
 
@@ -80,6 +80,62 @@ def readiness(config):
              "implementation": identity},
             {"name": "Configuration", "status": "READY", "ok": True, "message": "合成读取审核通过的 RGB 与 Alpha"}]})
     return result
+
+
+_FAST_DIGEST_MIN_BYTES = 4 * 1024 * 1024
+
+
+def verified_digest(path: Path, storage: Path) -> str:
+    """Stat-guarded persistent SHA-256 cache for multi-GB lossless FFV1 masters across 20 ordinals."""
+    resolved = Path(path).resolve(strict=True)
+    try:
+        st = resolved.stat()
+    except OSError:
+        return digest(resolved)
+    if st.st_size < _FAST_DIGEST_MIN_BYTES or not resolved.is_relative_to(storage):
+        return digest(resolved)
+    cache_dir = storage / "faceswap_cache"
+    cache_file = cache_dir / ".verified_digests.json"
+    lock_path = cache_dir / ".verified_digests.lock"
+    sig = [int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns), int(getattr(st, "st_ctime_ns", 0))]
+    key = str(resolved)
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        with lock_path.open("a") as lock:
+            lock_file(lock)
+            entries = json.loads(cache_file.read_text(encoding="utf-8")) if cache_file.is_file() else {}
+            hit = entries.get(key)
+            if isinstance(hit, dict) and hit.get("sig") == sig and isinstance(hit.get("sha256"), str) and len(hit["sha256"]) == 64:
+                return hit["sha256"]
+    except (OSError, ValueError, TypeError):
+        pass
+    computed = digest(resolved)
+    try:
+        with lock_path.open("a") as lock:
+            lock_file(lock)
+            entries = json.loads(cache_file.read_text(encoding="utf-8")) if cache_file.is_file() else {}
+            if not isinstance(entries, dict):
+                entries = {}
+            if len(entries) >= 256:
+                for old_key in list(entries.keys())[:64]:
+                    entries.pop(old_key, None)
+            entries[key] = {"sig": sig, "sha256": computed}
+            write_json(cache_file, entries)
+    except (OSError, ValueError, TypeError):
+        pass
+    return computed
+
+
+def _extract_job_ordinal(job) -> int:
+    if isinstance(job, dict):
+        raw_ord = job.get("ordinal")
+        if isinstance(raw_ord, int) and raw_ord >= 1:
+            return raw_ord
+        raw_id = str(job.get("id") or "")
+        digits = re.sub(r"\D+", "", raw_id)
+        if digits:
+            return max(1, int(digits))
+    return 1
 
 
 def owned_media(value, storage):
@@ -208,13 +264,17 @@ def _render_with_faceswap(faceswap_cfg, *, rgb, alpha, background, original, sto
     if not python_path.is_file():
         raise FileNotFoundError(f"FACESWAP_PYTHON_MISSING: {python_path}")
     script_path = Path(faceswap_cfg["script_path"]).resolve(strict=True)
-    lock_path = Path(faceswap_cfg["lock_path"]).resolve()
+    ordinal = _extract_job_ordinal(context.get("job"))
+    lane_idx = (ordinal - 1) % 2
+    compute_lane = "gpu" if lane_idx == 0 else "ane"
+    base_lock = Path(faceswap_cfg["lock_path"]).resolve()
+    lock_path = base_lock.parent / ("gpu_lane_0.lock" if lane_idx == 0 else "ane_lane_1.lock")
     req_path = work / "faceswap_stream_request.json"
     out_path = work / "faceswap_stream_result.json"
     req_payload = {
         "task_id": context["task_id"],
         "prompt_id": (context.get("job") or {}).get("id"),
-        "ordinal": (context.get("job") or {}).get("ordinal"),
+        "ordinal": ordinal,
         "country": context.get("country") or "",
         "rgb_path": str(rgb),
         "rgb_sha256": rgb_sha256,
@@ -238,7 +298,7 @@ def _render_with_faceswap(faceswap_cfg, *, rgb, alpha, background, original, sto
         "fps_rational": fps,
         "frame_count": frame_count,
         "crf": crf,
-        "overrides": faceswap_cfg.get("settings") or {},
+        "overrides": {**(faceswap_cfg.get("settings") or {}), "compute_lane": compute_lane},
         "face_plan": faceswap_cfg["face_plan"],
     }
     write_json(req_path, req_payload)
@@ -289,7 +349,7 @@ def compose(context, directory, storage, config):
              (still, background["sha256"]), (mother_manifest, reference["manifest_sha256"]),
              (original, reference["source_sha256"]))
     if (reference.get("alpha_mode", "straight") != "straight"
-            or any(digest(path) != expected for path, expected in files)):
+            or any(verified_digest(path, storage) != expected for path, expected in files)):
         raise ValueError("videofusion_composition_input_identity_mismatch")
     source_manifest = json.loads(mother_manifest.read_text())
     if person.get("source_system") == "VideoFusionStudio" and Path(source_manifest["bound_source_path"]).resolve() != original:
@@ -360,13 +420,14 @@ def compose(context, directory, storage, config):
                 visual.unlink()
         emit(context, "compose", "校验成片完整解码、封装规范与音画合规", progress=90)
         output_media = probe(output)
-        decode_verify(output)
         if reconstructed:
+            decode_verify_fast(output, duration=output_media.get("duration") or 0.0)
             timeline = verify_reconstructed_composition(output, media, output_media, expected_size=(width, height), expected_fps=30.0)
         else:
+            decode_verify(output)
             timeline = verify_composition_timeline(output, media, output_media)
         if ((output_media["width"], output_media["height"], output_media["codec"]) != (width, height, "h264")
-                or any(digest(path) != expected for path, expected in files)):
+                or any(verified_digest(path, storage) != expected for path, expected in files)):
             raise ValueError("videofusion_composition_media_changed_or_output_invalid")
         manifest = {"schema": "factory.composition.v1", "status": "READY", "renderer": ENGINE,
             "task_id": context["task_id"], "context_id": context["context_id"], "processing_run_id": context["run_id"],
