@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import select
 import shutil
 import subprocess
 import sys
@@ -294,6 +295,75 @@ def claim_or_pick_pooled_face(
         return None, full_exclude
 
 
+def pick_emergency_fallback_face(
+    cache_root: Path,
+    *,
+    claim_scope: str,
+    claim_tag: str,
+    gender: str,
+    seed: int,
+    host_embedding: np.ndarray | None,
+    base_exclude: list[np.ndarray],
+    max_host_similarity: float = 0.35,
+) -> dict | None:
+    """Last-resort zero-outage fallback: select the most distinct same-gender pooled face."""
+    pool_root = Path(cache_root) / "auto_face_pool"
+    if not pool_root.is_dir():
+        return None
+    claimed_root = pool_root / ".claimed"
+    scope_dir = claimed_root / claim_scope
+    target_g = gender if gender in {"female", "male"} else "female"
+    with _flock_exclusive(pool_root / ".pool.lock"):
+        full_exclude = list(base_exclude)
+        if scope_dir.is_dir():
+            for npy_file in sorted(scope_dir.glob("*.npy")):
+                if npy_file.stem == claim_tag:
+                    continue
+                try:
+                    vec = np.load(str(npy_file)).astype(np.float32).reshape(-1)
+                    if vec.shape == (512,):
+                        full_exclude.append(vec)
+                except (OSError, ValueError):
+                    continue
+        best: dict | None = None
+        for bdir in sorted(pool_root.iterdir(), key=lambda p: p.name):
+            if not bdir.is_dir() or bdir.name.startswith(".") or f"_{target_g}_" not in bdir.name:
+                continue
+            for edir in sorted(bdir.iterdir(), key=lambda p: p.name):
+                if not edir.is_dir() or edir.name.startswith("."):
+                    continue
+                face_png = edir / "face.png"
+                emb_npy = edir / "embedding.npy"
+                if not face_png.is_file() or not emb_npy.is_file():
+                    continue
+                try:
+                    emb = np.load(str(emb_npy)).astype(np.float32).reshape(-1)
+                except (OSError, ValueError):
+                    continue
+                norm = float(np.linalg.norm(emb))
+                if emb.shape != (512,) or norm <= 1e-6:
+                    continue
+                emb = (emb / norm).astype(np.float32)
+                if host_embedding is not None and float(np.dot(emb, host_embedding)) > max_host_similarity:
+                    continue
+                max_sim = max((float(np.dot(emb, other)) for other in full_exclude), default=-1.0)
+                if best is None or max_sim < best["max_similarity"]:
+                    best = {
+                        "path": str(face_png),
+                        "seed": int(seed),
+                        "prompt": "auto_face_pool_emergency_fallback",
+                        "attempts": 0,
+                        "pool_hit": True,
+                        "pool_entry_id": edir.name,
+                        "embedding": emb,
+                        "max_similarity": round(float(max_sim), 4),
+                    }
+        if best is not None:
+            scope_dir.mkdir(parents=True, exist_ok=True)
+            np.save(str(scope_dir / f"{claim_tag}.npy"), best["embedding"])
+        return best
+
+
 def commit_synthesized_face_claim(
     cache_root: Path,
     *,
@@ -350,7 +420,10 @@ def generate_image(config: dict, prompt: str, seed: int, output: Path) -> None:
     command = [str(Path(sys.executable).parent / config["mflux_command"]), "--model", config["mflux_model"],
                "--prompt", prompt, "--width", str(config["mflux_size"]), "--height", str(config["mflux_size"]),
                "--steps", str(config["mflux_steps"]), "--seed", str(seed), "--output", str(output)]
-    result = subprocess.run(command, capture_output=True, text=True)  # child exit frees all Metal memory
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=240)  # child exit frees all Metal memory
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("FACESWAP_MFLUX_TIMEOUT") from exc
     if result.returncode or not output.is_file():
         raise RuntimeError("FACESWAP_FACE_GENERATION_FAILED: " + (result.stderr or result.stdout)[-600:])
 
@@ -372,8 +445,15 @@ class _MfluxWorker:
             self.close()
             raise RuntimeError("FACESWAP_MFLUX_WORKER_NOT_READY")
 
-    def _read(self) -> dict:
-        line = self.proc.stdout.readline() if self.proc.stdout else ""
+    def _read(self, timeout_s: float = 240.0) -> dict:
+        if not self.proc.stdout:
+            raise RuntimeError("FACESWAP_MFLUX_WORKER_EXITED")
+        if hasattr(self.proc.stdout, "fileno"):
+            ready_r, _, _ = select.select([self.proc.stdout], [], [], timeout_s)
+            if not ready_r:
+                self.close()
+                raise RuntimeError("FACESWAP_MFLUX_WORKER_TIMEOUT")
+        line = self.proc.stdout.readline()
         if not line:
             raise RuntimeError("FACESWAP_MFLUX_WORKER_EXITED")
         return json.loads(line)
@@ -518,7 +598,7 @@ def _synthesize_impl(config: dict, country: str, gender: str, bucket_group: str,
     retries = max(1, int(config["face_retries"]))
     fallback = None
     relaxed_fallback = None
-    relax_accept_from = max(4, retries // 2) if retries >= 6 else max(1, retries - 1)
+    relax_accept_from = max(4, retries // 2) if retries >= 6 else 0
     workdir.mkdir(parents=True, exist_ok=True)
     worker = None
     use_warm_worker = generate_image is _DEFAULT_GENERATE_IMAGE and bool(config.get("mflux_model"))

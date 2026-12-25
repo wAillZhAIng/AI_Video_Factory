@@ -395,6 +395,7 @@ def _call_llm_stream(llm_cfg: dict[str, str], system_prompt: str, user_prompt: s
         try:
             if use_stream:
                 chunks: list[str] = []
+                stream_t0 = time.monotonic()
                 with httpx.Client(timeout=timeout_s) as client:
                     with client.stream("POST", url, headers=headers, json=body) as resp:
                         if resp.status_code in (429, 500, 502, 503, 504) and attempt + 1 < max_attempts:
@@ -402,6 +403,8 @@ def _call_llm_stream(llm_cfg: dict[str, str], system_prompt: str, user_prompt: s
                             continue
                         resp.raise_for_status()
                         for raw_line in resp.iter_lines():
+                            if time.monotonic() - stream_t0 > timeout_s:
+                                raise httpx.ReadTimeout("SSE total wall-clock timeout exceeded")
                             line = (raw_line or "").strip()
                             if not line or not line.startswith("data:"):
                                 continue
@@ -541,23 +544,28 @@ async def _synthesize_edge_tts_async(
     rate: str,
     pitch: str,
     out_mp3: Path,
+    *,
+    timeout_s: float = 35.0,
 ) -> list[dict[str, Any]]:
     import edge_tts  # noqa: PLC0415
 
-    comm = edge_tts.Communicate(text, voice=voice, rate=rate, pitch=pitch, boundary="WordBoundary")
-    boundaries: list[dict[str, Any]] = []
-    with out_mp3.open("wb") as fh:
-        async for chunk in comm.stream():
-            ctype = chunk.get("type")
-            if ctype == "audio":
-                fh.write(chunk["data"])
-            elif ctype in ("WordBoundary", "SentenceBoundary"):
-                offset_s = float(chunk.get("offset", 0)) / 10_000_000.0
-                dur_s = float(chunk.get("duration", 0)) / 10_000_000.0
-                token = str(chunk.get("text") or "").strip()
-                if token:
-                    boundaries.append({"start": offset_s, "end": offset_s + max(0.08, dur_s), "text": token})
-    return boundaries
+    async def _run_stream() -> list[dict[str, Any]]:
+        comm = edge_tts.Communicate(text, voice=voice, rate=rate, pitch=pitch, boundary="WordBoundary")
+        boundaries: list[dict[str, Any]] = []
+        with out_mp3.open("wb") as fh:
+            async for chunk in comm.stream():
+                ctype = chunk.get("type")
+                if ctype == "audio":
+                    fh.write(chunk["data"])
+                elif ctype in ("WordBoundary", "SentenceBoundary"):
+                    offset_s = float(chunk.get("offset", 0)) / 10_000_000.0
+                    dur_s = float(chunk.get("duration", 0)) / 10_000_000.0
+                    token = str(chunk.get("text") or "").strip()
+                    if token:
+                        boundaries.append({"start": offset_s, "end": offset_s + max(0.08, dur_s), "text": token})
+        return boundaries
+
+    return await asyncio.wait_for(_run_stream(), timeout=timeout_s)
 
 
 def _synthesize_edge_tts(text: str, voice: str, rate: str, pitch: str, out_mp3: Path) -> list[dict[str, Any]]:

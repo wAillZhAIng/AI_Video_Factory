@@ -252,6 +252,15 @@ class LogicTests(unittest.TestCase):
             self.assertIsNone(miss)
             self.assertEqual(len(excl), 5)
 
+            # Emergency fallback picks a valid non-host face rather than letting cold mflux failure crash compose
+            from face_synthesizer import pick_emergency_fallback_face
+            em = pick_emergency_fallback_face(
+                cache_root, claim_scope="task_person_g1", claim_tag="ord_06_primary",
+                gender="female", seed=1006, host_embedding=host_vec, base_exclude=[], max_host_similarity=0.35,
+            )
+            self.assertIsNotNone(em)
+            self.assertTrue(em["pool_hit"])
+
     def test_compute_lane_config_validation(self):
         self.assertEqual(load_config(overrides={"compute_lane": "ane"})["compute_lane"], "ane")
         self.assertEqual(load_config(overrides={"compute_lane": "gpu"})["compute_lane"], "gpu")

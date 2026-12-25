@@ -633,6 +633,33 @@ class TierBReconstructedCompositionTests(unittest.TestCase):
             with patch.object(compose_worker, "digest", side_effect=AssertionError("should hit stat cache")):
                 self.assertEqual(compose_worker.verified_digest(big, storage), expected)
 
+    def test_transient_runtime_error_marks_compose_result_retryable(self):
+        import sys
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            ctx_path = base / "ctx.json"
+            res_path = base / "res.json"
+            ctx_path.write_text(json.dumps({"task_id": "t1", "context_id": "c1"}), encoding="utf-8")
+            with patch.object(compose_worker, "load_legacy", return_value={}), \
+                 patch.object(compose_worker, "compose", side_effect=RuntimeError("FACESWAP_MFLUX_TIMEOUT")), \
+                 patch.object(sys, "argv", ["w", "--legacy-root", str(base), "--stage", "compose",
+                                            "--context", str(ctx_path), "--result", str(res_path),
+                                            "--directory", str(base), "--factory-storage-root", str(base)]):
+                rc = compose_worker.main()
+            self.assertEqual(rc, 1)
+            out = json.loads(res_path.read_text(encoding="utf-8"))
+            self.assertEqual(out["status"], "FAILED")
+            self.assertTrue(out["retryable"])
+
+            with patch.object(compose_worker, "load_legacy", return_value={}), \
+                 patch.object(compose_worker, "compose", side_effect=ValueError("videofusion_composition_input_identity_mismatch")), \
+                 patch.object(sys, "argv", ["w", "--legacy-root", str(base), "--stage", "compose",
+                                            "--context", str(ctx_path), "--result", str(res_path),
+                                            "--directory", str(base), "--factory-storage-root", str(base)]):
+                compose_worker.main()
+            out_val = json.loads(res_path.read_text(encoding="utf-8"))
+            self.assertFalse(out_val["retryable"])
+
 
 class PlanBPipelinedExecutionTests(unittest.IsolatedAsyncioTestCase):
     async def test_parallel_compose_waits_for_first_gate_then_overlaps_bg_and_dual_compose(self):

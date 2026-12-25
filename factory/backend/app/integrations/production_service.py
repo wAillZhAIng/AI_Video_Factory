@@ -1918,6 +1918,42 @@ class ProductionService:
             if self._serial_finalization_failure(state, group, task):
                 await self._reconcile_serial_finalization(group['id'])
                 return
+            if self._is_sequence_local_compose_failure(state, task):
+                retries_map = group.get('local_compose_auto_retries') or {}
+                used_retries = int(retries_map.get(task['id']) or 0)
+                if used_retries < 2:
+                    def mark_auto_retry(current):
+                        live = self._serial_active(current)
+                        if live and live.get('id') == group['id'] and live.get('cursor') == group['cursor']:
+                            live.setdefault('local_compose_auto_retries', {})[task['id']] = used_retries + 1
+                            live.pop('last_error', None)
+                            audit(current, 'production.person_serial_local_compose_retry', group['id'],
+                                  f"本地合成阶段临时失败自动续跑 ({used_retries + 1}/2)，不重复任何外部付费请求", task['id'])
+                    await asyncio.to_thread(self.repository.mutate, mark_auto_retry)
+                    try:
+                        res = await self.continue_task(task['id'], stage='background', explicit=True)
+                        if res.get('accepted') and res.get('batch_id'):
+                            await self.launch(res['batch_id'])
+                    except HTTPException as exc:
+                        def save_retry_err(current):
+                            live = self._serial_active(current)
+                            if live and live.get('id') == group['id'] and live.get('cursor') == group['cursor']:
+                                live['last_error'] = {'code': str(exc.detail).split('：', 1)[0][:120],
+                                                      'message': str(exc.detail)[:500], 'at': now()}
+                        await asyncio.to_thread(self.repository.mutate, save_retry_err)
+                    return
+                if not group.get('last_error'):
+                    seq_err = (task.get('context') or {}).get('production', {}).get('background_sequence_failure') or {}
+                    def surface_compose_err(current):
+                        live = self._serial_active(current)
+                        if live and live.get('id') == group['id'] and live.get('cursor') == group['cursor'] and not live.get('last_error'):
+                            live['last_error'] = {
+                                'code': str(seq_err.get('error_code') or 'VIDEOFUSION_COMPOSE_FAILED'),
+                                'stage': 'compose',
+                                'message': f"BG{int(seq_err.get('ordinal') or 0):02d} 本地合成连续重试仍失败，请检查合成日志后继续",
+                                'at': now(),
+                            }
+                    await asyncio.to_thread(self.repository.mutate, surface_compose_err)
             return
         elif task.get('status') in {'WAITING_REVIEW', 'WAITING_MANUAL'} and refusal.get('code') in EXTERNAL_AUTHORIZATION_ERRORS:
             production = task.get('context', {}).get('production', {})
@@ -3417,6 +3453,28 @@ class ProductionService:
         plan = self._studio_repair_policy(plan)
         if plan.get('status') == 'RUNNING':
             return plan
+        if plan.get('status') == 'NOT_REPAIRABLE' and plan.get('action') == 'NONE':
+            state = self.repository.state()
+            task = find(state, 'tasks', task_id)
+            if self._is_sequence_local_compose_failure(state, task):
+                busy = any(b.get('status') in {'RUNNING', 'QUEUED'} for b in state.get('batches', [])) or any(
+                    r.get('status') in {'running', 'queued'} for r in state.get('runs', []))
+                blocked = unresolved_business_tickets(self.settings.storage_root)
+                if not blocked:
+                    seq = (task.get('context') or {}).get('production', {}).get('background_sequence_failure') or {}
+                    return {
+                        **plan,
+                        'status': 'WAITING_QUEUE' if busy else 'READY_TO_REPAIR',
+                        'can_auto_repair': not busy,
+                        'action': 'RETRY_LOCAL_SEQUENCE_COMPOSE',
+                        'task_id': task_id,
+                        'stage': 'compose',
+                        'paid_requests': 0,
+                        'known_bug_id': 'VF-LOCAL-COMPOSE-RETRY',
+                        'known_bug_title': '本地视频合成临时异常，可安全续跑',
+                        'repair_strategy': '复用已保存背景与纯人像母资产续跑缺失序号成片，不重复外部请求',
+                        'message': f"BG{int(seq.get('ordinal') or 0):02d} 本地合成中断；已保存前序结果，点击一键修复即可继续。",
+                    }
         # When the AI failure is not safely retryable, this same button can
         # independently restore the unpaid RPA dependency. It must never turn
         # a failed person into an approved one or advance production.
@@ -4388,6 +4446,18 @@ class ProductionService:
             return governed_plan
         if plan.get("action") == "OPEN_CUTOUT_WORKBENCH":
             return plan
+        if plan.get("action") == "RETRY_LOCAL_SEQUENCE_COMPOSE":
+            if not plan.get("can_auto_repair"):
+                return plan
+            res = await self.continue_task(task_id, stage="background", explicit=True)
+            return {
+                "accepted": bool(res.get("accepted")),
+                "status": "QUEUED" if res.get("accepted") else "WAITING_QUEUE",
+                "task_id": task_id,
+                "batch_id": res.get("batch_id"),
+                "paid_requests": 0,
+                "message": res.get("message", "已排队从缺失序号继续本地合成。"),
+            }
         if repair_provider is not None:
             raise HTTPException(409, "VIDEOFUSION_JIANYING_QUEUE_REQUIRED")
         if plan.get("action") == "RESUME_SKIPPED_BACKGROUND":
@@ -7546,11 +7616,15 @@ class ProductionService:
                 return ("bg_failed", {"error_code": "BACKGROUND_ASSET_NOT_VERIFIED"})
             return ("ok", (job, background))
 
-        async def _execute_compose_step(ordinal, prompt, job, background):
+        async def _execute_compose_step(ordinal, prompt, job, background, *, stop_flag=None):
             await self._task_checkpoint(batch_id, task_id)
+            if stop_flag is not None and stop_flag.is_set():
+                return ("stopped", None)
             composition = self._asset(task_id, "compose", prompt["id"], person=person, background=background)
             rendered = composition is None or (requested == "compose" and not automatic_videofusion)
             if rendered:
+                if stop_flag is not None and stop_flag.is_set():
+                    return ("stopped", None)
                 compose_context = {**context, "job": job, "person_asset": person, "background_asset": background}
                 if self.faceswap is not None:
                     live_state = self.repository.state()
@@ -7705,24 +7779,35 @@ class ProductionService:
                             break
                         job, background = bg_payload
                         ready_queue.put_nowait((ordinal, prompt, job, background))
+                except BaseException:
+                    stop_pipeline.set()
+                    raise
                 finally:
                     for _ in range(compose_workers):
                         ready_queue.put_nowait(None)
 
             async def _compose_consumer():
-                while True:
-                    item = await ready_queue.get()
-                    if item is None:
-                        break
-                    if stop_pipeline.is_set():
-                        continue
-                    ordinal, prompt, job, background = item
-                    comp_status, comp_payload = await _execute_compose_step(ordinal, prompt, job, background)
-                    if comp_status != "ok":
-                        pipeline_errors.append((ordinal, comp_status, prompt, comp_payload))
-                        stop_pipeline.set()
-                        continue
-                    completed_rows[ordinal] = comp_payload
+                try:
+                    while True:
+                        item = await ready_queue.get()
+                        if item is None:
+                            break
+                        if stop_pipeline.is_set():
+                            continue
+                        ordinal, prompt, job, background = item
+                        comp_status, comp_payload = await _execute_compose_step(
+                            ordinal, prompt, job, background, stop_flag=stop_pipeline
+                        )
+                        if comp_status == "stopped":
+                            continue
+                        if comp_status != "ok":
+                            pipeline_errors.append((ordinal, comp_status, prompt, comp_payload))
+                            stop_pipeline.set()
+                            continue
+                        completed_rows[ordinal] = comp_payload
+                except BaseException:
+                    stop_pipeline.set()
+                    raise
 
             tasks = [
                 asyncio.create_task(_bg_producer()),
@@ -9835,18 +9920,25 @@ class ProductionService:
                                "重启前外部请求状态未知；请核实已保存请求和回执，不会自动再次付费")
                     continue
                 latest = runs[-1] if runs else {}
-                pid = latest.get("pid") if latest.get("id") in self.recovered_run_ids else None
-                if pid:
+                live_worker_blocked = False
+                for candidate_run in runs:
+                    pid = candidate_run.get("pid") if candidate_run.get("id") in self.recovered_run_ids else None
+                    if not pid:
+                        continue
                     try:
                         probe_process(pid)
                     except ProcessLookupError:
-                        pass
+                        continue
                     except PermissionError:
-                        self._wait(task_id, "WORKER_STATUS_UNKNOWN", latest.get("stage", "collector"), f"无法确认原进程 PID {pid}；不会并行重交")
-                        continue
+                        self._wait(task_id, "WORKER_STATUS_UNKNOWN", candidate_run.get("stage", "collector"), f"无法确认原进程 PID {pid}；不会并行重交")
+                        live_worker_blocked = True
+                        break
                     else:
-                        self._wait(task_id, "WORKER_STILL_RUNNING", latest.get("stage", "collector"), f"原进程 PID {pid} 仍存在；先核实执行结果，不重复启动")
-                        continue
+                        self._wait(task_id, "WORKER_STILL_RUNNING", candidate_run.get("stage", "collector"), f"原进程 PID {pid} 仍存在；先核实执行结果，不重复启动")
+                        live_worker_blocked = True
+                        break
+                if live_worker_blocked:
+                    continue
                 collector_safe = False
                 code = latest.get("error_code")
                 saved_mode = task["context"].get("production", {}).get("requested_stage") == "saved_background_compose"

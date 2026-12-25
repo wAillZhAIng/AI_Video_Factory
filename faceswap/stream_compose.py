@@ -40,6 +40,7 @@ from audio_reconstructor import reconstruct_audio_and_subtitles  # noqa: E402
 from face_synthesizer import (  # noqa: E402
     claim_or_pick_pooled_face,
     commit_synthesized_face_claim,
+    pick_emergency_fallback_face,
     synthesize,
 )
 from models import missing  # noqa: E402
@@ -136,11 +137,62 @@ def _analysis_cache_key(rgb_sha256: str, config: dict, stride: int, *, target_fp
 
 
 def _ffmpeg_reader(path: Path, width: int, height: int, *, pix_fmt: str, vf: str | None = None, ffmpeg: str = "ffmpeg"):
+    del width, height
     cmd = [str(ffmpeg), "-hide_banner", "-loglevel", "error", "-i", str(path)]
     if vf:
         cmd.extend(["-vf", vf])
     cmd.extend(["-f", "rawvideo", "-pix_fmt", pix_fmt, "-"])
-    return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    # Disk-backed anonymous temp file avoids 64 KB OS pipe stderr deadlocks on long clips.
+    err_file = tempfile.TemporaryFile()
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err_file)
+    except Exception:
+        err_file.close()
+        raise
+    proc._err_file = err_file  # type: ignore[attr-defined]
+    return proc
+
+
+def _reap_proc_with_err(proc: subprocess.Popen, *, timeout_s: float = 45.0) -> tuple[int, str]:
+    if proc.stdin:
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+    if proc.stdout:
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
+    try:
+        rc = proc.wait(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        rc = proc.wait()
+    err_text = ""
+    err_file = getattr(proc, "_err_file", None)
+    if err_file is not None:
+        try:
+            err_file.seek(0)
+            err_text = err_file.read().decode(errors="replace")
+        except OSError:
+            err_text = ""
+        finally:
+            try:
+                err_file.close()
+            except OSError:
+                pass
+    elif proc.stderr:
+        try:
+            err_text = proc.stderr.read().decode(errors="replace")
+        except OSError:
+            err_text = ""
+        finally:
+            try:
+                proc.stderr.close()
+            except OSError:
+                pass
+    return rc, err_text
 
 
 def _read_exact(stream, size: int) -> bytes | None:
@@ -213,10 +265,8 @@ def ensure_analysis_cache(
                     raise RuntimeError(f"FACESWAP_RGB_SHORT_READ:{frames_read}/{expected_frames}")
                 frames_read += 1
         finally:
-            if proc.stdout:
-                proc.stdout.close()
-            err = proc.stderr.read().decode(errors="replace") if proc.stderr else ""
-            if proc.wait():
+            rc, err = _reap_proc_with_err(proc, timeout_s=45.0)
+            if rc:
                 raise RuntimeError("FACESWAP_RGB_DECODE_FAILED:" + err[-400:])
         if frames_read <= 0:
             raise RuntimeError(f"FACESWAP_RGB_FRAME_MISMATCH:{frames_read}/{expected_frames}")
@@ -354,10 +404,8 @@ def ensure_analysis_cache(
                 weight_arr[k_idx, t_idx] = float(w)
                 base_mask_arr[k_idx, t_idx] = np.clip(np.rint(base * 255.0), 0, 255).astype(np.uint8)
     finally:
-        if proc.stdout:
-            proc.stdout.close()
-        err = proc.stderr.read().decode(errors="replace") if proc.stderr else ""
-        if proc.wait():
+        rc, err = _reap_proc_with_err(proc, timeout_s=45.0)
+        if rc:
             raise RuntimeError("FACESWAP_RGB_DECODE_FAILED:" + err[-400:])
     if frames_read <= 0 or (target_fps is None and frames_read != frame_count):
         raise RuntimeError(f"FACESWAP_RGB_FRAME_MISMATCH:{frames_read}/{expected_frames}")
@@ -475,11 +523,27 @@ def ensure_fg30_cache(
                     "-c:v", "ffv1", "-level", "1", "-pix_fmt", "gray",
                     str(tmp_alpha),
                 ]
-                p_rgb = subprocess.Popen(rgb_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-                p_alpha = subprocess.Popen(alpha_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-                rgb_err = p_rgb.stderr.read().decode(errors="replace") if p_rgb.stderr else ""
-                alpha_err = p_alpha.stderr.read().decode(errors="replace") if p_alpha.stderr else ""
-                rc_rgb, rc_alpha = p_rgb.wait(), p_alpha.wait()
+                p_rgb_err = tempfile.TemporaryFile()
+                p_alpha_err = tempfile.TemporaryFile()
+                p_rgb = None
+                p_alpha = None
+                try:
+                    p_rgb = subprocess.Popen(rgb_cmd, stdout=subprocess.DEVNULL, stderr=p_rgb_err)
+                    p_rgb._err_file = p_rgb_err  # type: ignore[attr-defined]
+                    p_alpha = subprocess.Popen(alpha_cmd, stdout=subprocess.DEVNULL, stderr=p_alpha_err)
+                    p_alpha._err_file = p_alpha_err  # type: ignore[attr-defined]
+                    rc_rgb, rgb_err = _reap_proc_with_err(p_rgb, timeout_s=600.0)
+                    p_rgb = None
+                    rc_alpha, alpha_err = _reap_proc_with_err(p_alpha, timeout_s=600.0)
+                    p_alpha = None
+                finally:
+                    for leftover in (p_rgb, p_alpha):
+                        if leftover is not None:
+                            leftover.kill()
+                            _reap_proc_with_err(leftover, timeout_s=5.0)
+                    for ef in (p_rgb_err, p_alpha_err):
+                        if not ef.closed:
+                            ef.close()
                 if rc_rgb or not tmp_rgb.is_file() or tmp_rgb.stat().st_size == 0:
                     raise RuntimeError("FACESWAP_FG30_RGB_CACHE_FAILED:" + rgb_err[-400:])
                 if rc_alpha or not tmp_alpha.is_file() or tmp_alpha.stat().st_size == 0:
@@ -580,24 +644,39 @@ def resolve_target_faces(
                 if models_bundle is None:
                     models_bundle = (Detector(config), Embedder(config), Attributes(config))
                 detector, embedder, attributes = models_bundle
-                gen = synthesize(
-                    config, country, gender, grp, s_val, tmp / role,
-                    detector, embedder, attributes,
-                    host_embedding=host_emb, exclude_embeddings=full_exclude, style_prompt=style_prompt,
-                    mflux_lock_path=(cache_root / "mflux_synth.lock") if cache_root is not None else None,
-                )
-                gen["pool_hit"] = False
-                if cache_root is not None:
-                    commit_synthesized_face_claim(
-                        cache_root,
-                        claim_scope=claim_scope,
-                        claim_tag=claim_tag,
-                        country=country,
-                        gender=gender,
-                        age_group_val=grp,
-                        candidate=gen,
-                        save_pool=pool_enabled,
+                try:
+                    gen = synthesize(
+                        config, country, gender, grp, s_val, tmp / role,
+                        detector, embedder, attributes,
+                        host_embedding=host_emb, exclude_embeddings=full_exclude, style_prompt=style_prompt,
+                        mflux_lock_path=(cache_root / "mflux_synth.lock") if cache_root is not None else None,
                     )
+                    gen["pool_hit"] = False
+                    if cache_root is not None:
+                        commit_synthesized_face_claim(
+                            cache_root,
+                            claim_scope=claim_scope,
+                            claim_tag=claim_tag,
+                            country=country,
+                            gender=gender,
+                            age_group_val=grp,
+                            candidate=gen,
+                            save_pool=pool_enabled,
+                        )
+                except RuntimeError:
+                    if cache_root is not None and pool_enabled:
+                        gen = pick_emergency_fallback_face(
+                            cache_root,
+                            claim_scope=claim_scope,
+                            claim_tag=claim_tag,
+                            gender=gender,
+                            seed=s_val,
+                            host_embedding=host_emb,
+                            base_exclude=exclude,
+                            max_host_similarity=max_host,
+                        )
+                    if gen is None:
+                        raise
             exclude.append(gen["embedding"])
             if idx == 0:
                 shutil.copyfile(gen["path"], out_face_png)
@@ -726,7 +805,15 @@ def render_swapped_background(request: dict, config: dict) -> dict:
     pass1_output = (work_dir / "visual_30fps.mp4") if dedup_v2 else output_path
     use_vt = _supports_videotoolbox()
     enc_cmd = _build_encode_cmd(width, height, render_rate, frame_count, crf, pass1_output, use_videotoolbox=use_vt)
-    enc_proc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    enc_err_file = tempfile.TemporaryFile()
+    try:
+        enc_proc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stderr=enc_err_file)
+    except Exception:
+        enc_err_file.close()
+        _reap_proc_with_err(rgb_proc, timeout_s=5.0)
+        _reap_proc_with_err(alpha_proc, timeout_s=5.0)
+        raise
+    enc_proc._err_file = enc_err_file  # type: ignore[attr-defined]
 
     rgb_bytes = source_width * source_height * 3
     alpha_bytes = source_width * source_height
@@ -807,15 +894,9 @@ def render_swapped_background(request: dict, config: dict) -> dict:
             rendered_frames += 1
     finally:
         for p in (rgb_proc, alpha_proc):
-            if p.stdout:
-                p.stdout.close()
-            if p.stderr:
-                p.stderr.read()
-            p.wait()
-        if enc_proc.stdin:
-            enc_proc.stdin.close()
-        enc_err = enc_proc.stderr.read().decode(errors="replace") if enc_proc.stderr else ""
-        if enc_proc.wait():
+            _reap_proc_with_err(p, timeout_s=30.0)
+        enc_rc, enc_err = _reap_proc_with_err(enc_proc, timeout_s=120.0)
+        if enc_rc:
             raise RuntimeError("FACESWAP_COMPOSE_ENCODE_FAILED:" + enc_err[-800:])
 
     if rendered_frames <= 0:

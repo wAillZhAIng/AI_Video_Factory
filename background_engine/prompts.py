@@ -315,11 +315,27 @@ def _parse_sse_completion(raw_text: str) -> dict:
     return payload
 
 
-def _read_completion_payload(response) -> dict:
-    raw_text = response.read().decode("utf-8", "replace")
+def _read_completion_payload(response, *, max_wall_s: float = 180.0) -> dict:
     headers = getattr(response, "headers", None)
     content_type = (headers.get("Content-Type") or "") if headers is not None else ""
-    if "text/event-stream" in content_type.casefold() or raw_text.lstrip().startswith("data:"):
+    is_sse_header = "text/event-stream" in content_type.casefold()
+    if hasattr(response, "readline") and is_sse_header:
+        started = time.monotonic()
+        lines: list[str] = []
+        while True:
+            if time.monotonic() - started > max_wall_s:
+                raise TimeoutError("SSE completion stream wall-clock timeout")
+            raw_line = response.readline()
+            if not raw_line:
+                break
+            decoded = raw_line.decode("utf-8", "replace") if isinstance(raw_line, (bytes, bytearray)) else str(raw_line)
+            lines.append(decoded)
+            stripped = decoded.strip()
+            if stripped.startswith("data:") and stripped[5:].strip() == "[DONE]":
+                break
+        return _parse_sse_completion("".join(lines))
+    raw_text = response.read().decode("utf-8", "replace")
+    if is_sse_header or raw_text.lstrip().startswith("data:"):
         return _parse_sse_completion(raw_text)
     return json.loads(raw_text)
 

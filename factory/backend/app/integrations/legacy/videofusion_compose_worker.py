@@ -489,7 +489,9 @@ def main():
             result["metadata"] = {"renderer": ENGINE, "manifest_path": str(manifest_path),
                                   "full_decode_verified": True, "cache_hit": cached}
     except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError) as error:
-        result.update(status="FAILED", error_code="VIDEOFUSION_COMPOSE_FAILED", error_message=safe(str(error)))
+        transient_local = isinstance(error, (RuntimeError, subprocess.SubprocessError))
+        result.update(status="FAILED", error_code="VIDEOFUSION_COMPOSE_FAILED",
+                      error_message=safe(str(error)), retryable=transient_local)
     write_json(args.result, result)
     return 0 if result["status"] == "READY" else 1
 
