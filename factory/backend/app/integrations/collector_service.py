@@ -1204,6 +1204,15 @@ class CollectorService:
 
     def _fail(self, task_id, run_id, code, message, result, process, started):
         policy = load_policy(self.settings)
+        # If a real downloaded MP4 exists on result.source_asset_metadata even though
+        # an upstream analysis call failed, register it into video_assets immediately
+        # so the operator sees it directly in /assets without manual review.
+        verified_source = None
+        if result and isinstance(result.get("source_asset_metadata"), dict):
+            cand = result["source_asset_metadata"]
+            cand_path = Path(cand.get("path") or "")
+            if cand.get("verified") and cand_path.is_file() and cand_path.stat().st_size > 0:
+                verified_source = copy.deepcopy(cand)
         def change(state):
             task, run = find(state, "tasks", task_id), find(state, "runs", run_id)
             review = code in REVIEW_ERRORS
@@ -1212,6 +1221,33 @@ class CollectorService:
                 task["collector_result"] = result
                 binding = next(row for row in state["legacy_bindings"] if row["task_id"] == task_id)
                 binding.update(video_id=result.get("video_id"), download_task_id=result.get("legacy_vidbee_task_id"), legacy_reference=result.get("legacy_result_reference") or {})
+            if verified_source:
+                exists = any(
+                    a.get("task_id") == task_id and a.get("type") == "source"
+                    and a.get("registry_status") == "registered"
+                    and a.get("sha256") == verified_source.get("sha256")
+                    for a in state.get("assets", [])
+                )
+                if not exists:
+                    sp = verified_source["path"]
+                    aid = new_id("ast")
+                    state["assets"].append({
+                        "id": aid, "task_id": task_id, "type": "source", "asset_type": "SOURCE_VIDEO",
+                        "name": Path(sp).name, "thumbnail": "",
+                        "duration": verified_source.get("duration") or 0,
+                        "width": verified_source.get("width") or 0, "height": verified_source.get("height") or 0,
+                        "fps": verified_source.get("fps") or 0, "codec": verified_source.get("codec") or "UNKNOWN",
+                        "country": task["country"], "keyword": task["keyword"],
+                        "status": "downloaded", "storage_path": sp, "external_path": sp, "created_at": now(),
+                        "sha256": verified_source.get("sha256"), "size": verified_source.get("file_size"),
+                        "mime_type": mimetypes.guess_type(sp)[0] or "video/mp4",
+                        "source_system": "TikTok_Auto", "source_url": result.get("video_url"),
+                        "legacy_video_id": result.get("video_id"), "legacy_context_id": result.get("context_id"),
+                        "legacy_reference": result.get("legacy_result_reference") or {},
+                        "registry_status": "registered", "probe_metadata": verified_source,
+                    })
+                    task["status"] = "COLLECTED"
+                    run["logs"].append(f"[AUTO REGISTER] 已将已下载原片直接登记入素材库（无需人工审核）：{aid}")
             run.update(status="failed", error_code=code, error_message=message)
             run["logs"].append("[REAL] " + code + "：" + message)
             self._run_end(run, process, started)
