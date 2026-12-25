@@ -19,7 +19,6 @@ import fcntl
 import hashlib
 import json
 import math
-import os
 import random
 import re
 import subprocess
@@ -390,36 +389,56 @@ def _call_llm_stream(llm_cfg: dict[str, str], system_prompt: str, user_prompt: s
         "temperature": 0.85,
         "stream": use_stream,
     }
-    if use_stream:
-        chunks: list[str] = []
-        with httpx.Client(timeout=timeout_s) as client:
-            with client.stream("POST", url, headers=headers, json=body) as resp:
-                resp.raise_for_status()
-                for raw_line in resp.iter_lines():
-                    line = (raw_line or "").strip()
-                    if not line or not line.startswith("data:"):
-                        continue
-                    data_str = line[5:].strip()
-                    if data_str == "[DONE]":
-                        break
-                    try:
-                        evt = json.loads(data_str)
-                    except ValueError:
-                        continue
-                    choices = evt.get("choices") or []
-                    if not choices:
-                        continue
-                    delta = choices[0].get("delta") or {}
-                    piece = delta.get("content")
-                    if isinstance(piece, str):
-                        chunks.append(piece)
-        return "".join(chunks).strip()
+    max_attempts = 3 if use_stream else 1
+    last_err: Exception | None = None
+    for attempt in range(max_attempts):
+        try:
+            if use_stream:
+                chunks: list[str] = []
+                with httpx.Client(timeout=timeout_s) as client:
+                    with client.stream("POST", url, headers=headers, json=body) as resp:
+                        if resp.status_code in (429, 500, 502, 503, 504) and attempt + 1 < max_attempts:
+                            time.sleep(2.5 * (attempt + 1))
+                            continue
+                        resp.raise_for_status()
+                        for raw_line in resp.iter_lines():
+                            line = (raw_line or "").strip()
+                            if not line or not line.startswith("data:"):
+                                continue
+                            data_str = line[5:].strip()
+                            if data_str == "[DONE]":
+                                break
+                            try:
+                                evt = json.loads(data_str)
+                            except ValueError:
+                                continue
+                            choices = evt.get("choices") or []
+                            if not choices:
+                                continue
+                            delta = choices[0].get("delta") or {}
+                            piece = delta.get("content")
+                            if isinstance(piece, str):
+                                chunks.append(piece)
+                text = "".join(chunks).strip()
+                if not text and attempt + 1 < max_attempts:
+                    time.sleep(2.5 * (attempt + 1))
+                    continue
+                return text
 
-    with httpx.Client(timeout=timeout_s) as client:
-        resp = client.post(url, headers=headers, json=body)
-        resp.raise_for_status()
-        data = resp.json()
-    return str(((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+            with httpx.Client(timeout=timeout_s) as client:
+                resp = client.post(url, headers=headers, json=body)
+                resp.raise_for_status()
+                data = resp.json()
+            return str(((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+        except httpx.HTTPError as exc:
+            last_err = exc
+            if attempt + 1 < max_attempts:
+                time.sleep(2.5 * (attempt + 1))
+                continue
+            raise
+    if last_err is not None:
+        raise last_err
+    return ""
 
 
 def _parse_json_scripts(raw_text: str) -> list[str]:

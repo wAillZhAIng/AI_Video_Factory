@@ -372,6 +372,30 @@ def _read_completion_payload(response: Any) -> dict[str, Any]:
     return json.loads(raw_text)
 
 
+def _read_completion_with_retry(opener: Any, request: urllib.request.Request, timeout: float | None, *, is_nblol: bool) -> dict[str, Any]:
+    max_tries = 3 if is_nblol else 1
+    for try_idx in range(max_tries):
+        try:
+            with opener(request, timeout=timeout) as response:
+                payload = _read_completion_payload(response)
+            content_txt = (((payload.get("choices") or [{}])[0].get("message") or {}).get("content") or "") if isinstance(payload, dict) else ""
+            if is_nblol and not str(content_txt).strip() and try_idx + 1 < max_tries:
+                time.sleep(2.0 * (try_idx + 1))
+                continue
+            return payload
+        except urllib.error.HTTPError as exc:
+            if is_nblol and exc.code in {429, 500, 502, 503, 504} and try_idx + 1 < max_tries:
+                time.sleep(2.0 * (try_idx + 1))
+                continue
+            raise
+        except (TimeoutError, urllib.error.URLError, OSError, json.JSONDecodeError):
+            if is_nblol and try_idx + 1 < max_tries:
+                time.sleep(2.0 * (try_idx + 1))
+                continue
+            raise
+    raise RuntimeError("vision API exhausted retries")
+
+
 def _response_content(payload: dict[str, Any]) -> str:
     choices = payload.get("choices")
     if not isinstance(choices, list) or not choices:
@@ -455,8 +479,7 @@ def match_product_references(
             method="POST",
         )
         opener = _product_managed_open if config.get("_studio_product_api") else urllib.request.urlopen
-        with opener(request, timeout=timeout_s) as response:
-            response_payload = _read_completion_payload(response)
+        response_payload = _read_completion_with_retry(opener, request, timeout_s, is_nblol=_is_nblol_endpoint(endpoint))
         result = _response_json(_response_content(response_payload))
         verdict = str(result.get("product_match", "")).casefold()
         confidence = float(result.get("confidence"))
@@ -764,8 +787,7 @@ def analyze_contact_sheet(
             },
             method="POST",
         )
-        with _semantic_open(request, timeout=timeout) as response:
-            payload = _read_completion_payload(response)
+        payload = _read_completion_with_retry(_semantic_open, request, timeout, is_nblol=_is_nblol_endpoint(endpoint))
         choices = payload.get("choices") if isinstance(payload, dict) else None
         if not isinstance(choices, list) or not choices:
             raise ValueError("semantic API returned no choices")

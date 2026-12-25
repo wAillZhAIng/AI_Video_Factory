@@ -410,10 +410,17 @@ class VideoVariationRenderer:
         return graded
 
 
-def _escape_ffmpeg_filter_path(path: Path) -> str:
-    """Escape path characters for FFmpeg filtergraph arguments (ass='...')."""
-    text = str(path).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
-    return text
+def _probe_visual_duration(path: Path, ffprobe: str = "ffprobe") -> float:
+    try:
+        out = subprocess.check_output(
+            [ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+            text=True,
+            timeout=20,
+        ).strip()
+        val = float(out)
+        return val if math.isfinite(val) and val > 0.2 else 0.0
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 0.0
 
 
 def reconstruct_timeline_and_finalize(
@@ -427,12 +434,18 @@ def reconstruct_timeline_and_finalize(
     ffmpeg: str = "ffmpeg",
 ) -> None:
     """Pass 2: Hardware-accelerated timeline reconstruction (trim + front Hook + 3-seg speed + ASS + AAC + metadata scrub)."""
+    visual_abs = visual_path.resolve()
+    audio_abs = audio_path.resolve() if (audio_path is not None and audio_path.is_file()) else None
+    sub_abs = subtitle_path.resolve() if (subtitle_path is not None and subtitle_path.is_file()) else None
+    output_abs = output_path.resolve()
+
     tl = variation_plan["timeline"]
     exp = variation_plan["export"]
     width = int(exp["width"])
     height = int(exp["height"])
     fps = float(exp.get("fps", TARGET_FPS))
     bitrate_k = int(exp.get("video_bitrate_kbps", 5400))
+    actual_dur = _probe_visual_duration(visual_abs)
 
     filters: list[str] = []
     segs = tl["segments"]
@@ -440,6 +453,11 @@ def reconstruct_timeline_and_finalize(
     for idx, seg in enumerate(segs):
         st = float(seg["start_s"])
         en = float(seg["end_s"])
+        if actual_dur > 0.5:
+            en = min(en, actual_dur)
+            st = min(st, max(0.0, en - 0.2))
+        if en <= st + 0.05:
+            continue
         spd = float(seg["speed"])
         lbl = f"s{idx}"
         filters.append(
@@ -447,7 +465,9 @@ def reconstruct_timeline_and_finalize(
         )
         seg_labels.append(f"[{lbl}]")
 
-    if len(seg_labels) > 1:
+    if not seg_labels:
+        filters.append(f"[0:v]fps={fps:.0f}[body]")
+    elif len(seg_labels) > 1:
         filters.append(f"{''.join(seg_labels)}concat=n={len(seg_labels)}:v=1:a=0[body]")
     else:
         filters.append(f"{seg_labels[0]}copy[body]")
@@ -456,17 +476,23 @@ def reconstruct_timeline_and_finalize(
     if hook:
         h_st = float(hook["start_s"])
         h_en = float(hook["end_s"])
+        if actual_dur > 0.5:
+            h_en = min(h_en, actual_dur)
+            h_st = min(h_st, max(0.0, h_en - 0.6))
         h_spd = float(hook["speed"])
+        hook_frames = max(15, int(math.floor(((h_en - h_st) / h_spd) * fps)))
+        hook_quant_s = hook_frames / fps
+        # Guarantee xfade offset + duration is strictly < frame-quantized hook duration (prevents silent body drop!)
+        xfade_s = min(float(hook["xfade_s"]), round(hook_quant_s * 0.42, 3))
+        xfade_offset = max(0.12, round((hook_frames - 3) / fps - xfade_s, 3))
         h_zoom = float(hook["zoom"])
-        xfade_s = float(hook["xfade_s"])
         transition = str(hook.get("transition") or "fade")
         zw = max(width, int(round(width * h_zoom / 2) * 2))
         zh = max(height, int(round(height * h_zoom / 2) * 2))
-        hook_out_s = (h_en - h_st) / h_spd
-        xfade_offset = max(0.3, round(hook_out_s - xfade_s, 3))
         filters.append(
             f"[0:v]trim=start={h_st:.3f}:end={h_en:.3f},setpts=(PTS-STARTPTS)/{h_spd:.4f},"
-            f"scale={zw}:{zh}:flags=lanczos,crop={width}:{height},fps={fps:.0f},settb=1/{fps:.0f},format=yuv420p[hook]"
+            f"scale={zw}:{zh}:flags=lanczos,crop={width}:{height},fps={fps:.0f},"
+            f"trim=end_frame={hook_frames},setpts=PTS-STARTPTS,settb=1/{fps:.0f},format=yuv420p[hook]"
         )
         filters.append(f"[body]fps={fps:.0f},settb=1/{fps:.0f},format=yuv420p[bodyf]")
         filters.append(
@@ -475,9 +501,11 @@ def reconstruct_timeline_and_finalize(
     else:
         filters.append("[body]format=yuv420p[vmain]")
 
-    if subtitle_path is not None and subtitle_path.is_file():
-        escaped = _escape_ffmpeg_filter_path(subtitle_path)
-        filters.append(f"[vmain]ass='{escaped}',format=yuv420p[vout]")
+    run_cwd: str | None = None
+    if sub_abs is not None:
+        # Run in subtitle directory with bare filename to avoid FFmpeg filtergraph escaping bugs on Unicode/spaces/colons
+        run_cwd = str(sub_abs.parent)
+        filters.append(f"[vmain]ass='{sub_abs.name}',format=yuv420p[vout]")
     else:
         filters.append("[vmain]format=yuv420p[vout]")
 
@@ -499,11 +527,11 @@ def reconstruct_timeline_and_finalize(
             "-profile:v", "high",
         ]
 
-    cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", str(visual_path)]
-    if audio_path is not None and audio_path.is_file():
-        cmd.extend(["-i", str(audio_path)])
+    cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", str(visual_abs)]
+    if audio_abs is not None:
+        cmd.extend(["-i", str(audio_abs)])
     cmd.extend(["-filter_complex", graph, "-map", "[vout]"])
-    if audio_path is not None and audio_path.is_file():
+    if audio_abs is not None:
         cmd.extend(["-map", "1:a:0", "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2", "-shortest"])
     else:
         cmd.append("-an")
@@ -517,8 +545,8 @@ def reconstruct_timeline_and_finalize(
         "-flags:v", "+bitexact",
         "-flags:a", "+bitexact",
         "-movflags", "+faststart",
-        str(output_path),
+        str(output_abs),
     ])
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    proc = subprocess.run(cmd, cwd=run_cwd, capture_output=True, text=True, timeout=600)
     if proc.returncode != 0:
         raise RuntimeError("TIMELINE_RECONSTRUCT_FAILED:" + (proc.stderr or proc.stdout)[-800:])

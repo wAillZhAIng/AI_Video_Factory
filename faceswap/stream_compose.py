@@ -5,7 +5,6 @@ import argparse
 import functools
 import hashlib
 import json
-import os
 import shutil
 import subprocess
 import sys
@@ -180,19 +179,87 @@ def ensure_analysis_cache(
 
     cache_root.mkdir(parents=True, exist_ok=True)
     detector, embedder, attributes = Detector(config), Embedder(config), Attributes(config)
-    occluder, parser = Occluder(config), RegionParser(config)
-    analysis = analyze(str(rgb_path), config, detector, embedder, attributes)
+    try:
+        analysis = analyze(str(rgb_path), config, detector, embedder, attributes)
+    except RuntimeError as exc:
+        if not str(exc).startswith(("FACESWAP_NO_FACE_FOUND", "FACESWAP_ATTRIBUTES_UNAVAILABLE")):
+            raise
+        analysis = None
 
-    refs = [analysis["reference_embedding"].astype(np.float32)]
-    second = analysis.get("second")
-    if second is not None:
-        refs.append(second["embedding"].astype(np.float32))
-    num_targets = len(refs)
     expected_frames = (
         max(1, int(round((frame_count / max(1.0, fps_value)) * effective_fps)))
         if target_fps is not None and abs(fps_value - effective_fps) > 0.5
         else frame_count
     )
+
+    if analysis is None:
+        # Hands/product-only clip: count exact 30fps frames cleanly and pass through without crashing
+        frame_bytes = width * height * 3
+        fps_vf = f"fps={effective_fps:.6g}" if (target_fps is not None and abs(fps_value - effective_fps) > 0.5) else None
+        proc = _ffmpeg_reader(rgb_path, width, height, pix_fmt="bgr24", vf=fps_vf, ffmpeg=ffmpeg)
+        frames_read = 0
+        try:
+            while True:
+                raw = _read_exact(proc.stdout, frame_bytes)
+                if raw is None:
+                    break
+                if len(raw) != frame_bytes:
+                    raise RuntimeError(f"FACESWAP_RGB_SHORT_READ:{frames_read}/{expected_frames}")
+                frames_read += 1
+        finally:
+            if proc.stdout:
+                proc.stdout.close()
+            err = proc.stderr.read().decode(errors="replace") if proc.stderr else ""
+            if proc.wait():
+                raise RuntimeError("FACESWAP_RGB_DECODE_FAILED:" + err[-400:])
+        if frames_read <= 0:
+            raise RuntimeError(f"FACESWAP_RGB_FRAME_MISMATCH:{frames_read}/{expected_frames}")
+        num_keyframes = (frames_read + stride - 1) // stride
+        meta = {
+            "schema": "faceswap.analysis_cache.v2" if target_fps is not None else "faceswap.analysis_cache.v1",
+            "cache_key": key,
+            "rgb_sha256": rgb_sha256,
+            "source_frame_count": frame_count,
+            "frame_count": frames_read,
+            "num_keyframes": num_keyframes,
+            "stride": stride,
+            "target_fps": effective_fps,
+            "width": width,
+            "height": height,
+            "gender": "female",
+            "age_bucket": "20-29",
+            "age_group": "20s",
+            "multi_host_detected": False,
+            "cluster_count": 0,
+            "no_face_passthrough": True,
+            "second_gender": None,
+            "second_age_group": None,
+        }
+        arrays = {
+            "refs": np.zeros((0, 512), dtype=np.float32),
+            "has_face": np.zeros((num_keyframes, 0), dtype=bool),
+            "kps": np.zeros((num_keyframes, 0, 5, 2), dtype=np.float32),
+            "inv_matrix": np.zeros((num_keyframes, 0, 2, 3), dtype=np.float32),
+            "weight": np.zeros((num_keyframes, 0), dtype=np.float32),
+            "base_mask_u8": np.zeros((num_keyframes, 0, 256, 256), dtype=np.uint8),
+            "occluded": np.zeros((num_keyframes, 0), dtype=np.uint8),
+            "profile": np.zeros((num_keyframes, 0), dtype=np.uint8),
+        }
+        with tempfile.TemporaryDirectory(prefix="." + key + ".", dir=cache_root) as staging:
+            sdir = Path(staging)
+            np.savez(str(sdir / "analysis_frames.npz"), **arrays)
+            (sdir / "analysis_meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+            if cache_dir.exists():
+                shutil.rmtree(cache_dir, ignore_errors=True)
+            sdir.rename(cache_dir)
+        return meta, arrays, False
+
+    occluder, parser = Occluder(config), RegionParser(config)
+    refs = [analysis["reference_embedding"].astype(np.float32)]
+    second = analysis.get("second")
+    if second is not None:
+        refs.append(second["embedding"].astype(np.float32))
+    num_targets = len(refs)
     capacity = expected_frames + 16
     num_keyframes_cap = (capacity + stride - 1) // stride
 
@@ -427,7 +494,8 @@ def render_swapped_background(request: dict, config: dict) -> dict:
         target_fps=target_fps if dedup_v2 else None,
     )
     frame_count = int(meta["frame_count"])
-    targets = resolve_target_faces(request, meta, arrays["refs"], config, work_dir)
+    no_face = bool(meta.get("no_face_passthrough")) or len(arrays["refs"]) == 0
+    targets = [] if no_face else resolve_target_faces(request, meta, arrays["refs"], config, work_dir)
     embeddings = [t["embedding"] for t in targets]
 
     bg_raw = cv2.imread(str(bg_path), cv2.IMREAD_COLOR)
@@ -453,8 +521,8 @@ def render_swapped_background(request: dict, config: dict) -> dict:
         bg_bgr=bg_raw,
     )
 
-    swapper = Swapper(config)
-    enhancer = Enhancer(config) if config.get("enhancer_enabled") else None
+    swapper = None if no_face else Swapper(config)
+    enhancer = (Enhancer(config) if (not no_face and config.get("enhancer_enabled")) else None)
     enhancer_blend = float(config.get("enhancer_blend", 0.55))
     color_strength = float(config.get("color_match_strength", 0.65))
 
@@ -615,7 +683,13 @@ def render_swapped_background(request: dict, config: dict) -> dict:
                     pass
 
     coverage = round(stats["swapped"] / max(1, rendered_frames), 4)
-    primary_target = targets[0]
+    primary_target = targets[0] if targets else {
+        "face_source": "no_face_passthrough",
+        "face_id": None,
+        "face_name": None,
+        "path": None,
+        "sha256": None,
+    }
     receipt = {
         "schema": "faceswap.stream_compose.v2" if dedup_v2 else "faceswap.stream_compose.v1",
         "status": "READY",

@@ -54,12 +54,15 @@ def analyze(video: str, config: dict, detector: Detector, embedder: Embedder, at
             ok, frame = capture.retrieve()
             if ok:
                 height, width = frame.shape[:2]
-                for face in detector.multi(frame):
+                detected = detector.multi(frame)
+                top_score = max((f.score for f in detected), default=0.0)
+                for face in detected:
                     center = 1.0 - min(1.0, abs((face.bbox[0] + face.bbox[2]) / 2 / width - .5) * 2)
+                    keep_img = face.score > 0.42 or (face.score >= top_score and top_score > 0.0)
                     observations.append({
                         "frame": sampled, "embedding": embedder(frame, face.kps), "kps": face.kps, "yaw": face.yaw,
                         "area": face.area / float(width * height), "center": center, "score": face.score,
-                        "sharp": _sharpness(frame, face.bbox), "image": frame.copy() if face.score > .6 else None})
+                        "sharp": _sharpness(frame, face.bbox), "image": frame.copy() if keep_img else None})
                 sampled += 1
         index += 1
     capture.release()
@@ -79,9 +82,10 @@ def analyze(video: str, config: dict, detector: Detector, embedder: Embedder, at
             genders.append(gender)
             ages.append(age)
     if not genders:
-        raise RuntimeError("FACESWAP_ATTRIBUTES_UNAVAILABLE")
-    gender = max(set(genders), key=genders.count)
-    age = max(set(ages), key=ages.count)
+        gender, age = "female", "20-29"
+    else:
+        gender = max(set(genders), key=genders.count)
+        age = max(set(ages), key=ages.count)
     multi = len(clusters) > 1 and clusters[1]["score"] > .75 * primary["score"]
     second = None
     if len(clusters) > 1 and config["multi_host_mode"] == "swap_top_two" and multi:

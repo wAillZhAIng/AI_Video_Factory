@@ -1703,7 +1703,8 @@ class ProductionService:
                 raise ValueError
         except (ValueError, AttributeError):
             raise HTTPException(422, 'PERSON_SERIAL_REQUEST_ID_REQUIRED') from None
-        if (not isinstance(task_ids, list) or len(task_ids) != 2 or len(set(task_ids)) != 2
+        if (not isinstance(task_ids, list) or len(task_ids) < 2 or len(task_ids) > 100
+                or len(set(task_ids)) != len(task_ids)
                 or any(not isinstance(x, str) or not x for x in task_ids)):
             raise HTTPException(422, 'PERSON_SERIAL_TWO_DISTINCT_TASKS_REQUIRED')
         # Keep serial-queue admission independent of retired AI handoffs.

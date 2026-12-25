@@ -166,8 +166,11 @@ def readiness(config: dict, *, refresh=False) -> dict:
         queue = require_rpa(config)
         if config.get("_factory_storage_root"):
             from app.integrations.rpa_probe import probe_status, refresh_probe
-            status = refresh_probe(Path(config["_factory_storage_root"]), config["rpa_chatgpt_url"],
-                                   Path(config["_factory_config_path"]).parent / "shadowbot_chatgpt.py") if refresh else probe_status(Path(config["_factory_storage_root"]))
+            storage_root = Path(config["_factory_storage_root"])
+            consumer_path = Path(config["_factory_config_path"]).parent / "shadowbot_chatgpt.py"
+            status = refresh_probe(storage_root, config["rpa_chatgpt_url"], consumer_path) if refresh else probe_status(storage_root)
+            if not refresh and status.get("error_code") == "RPA_PROBE_STALE":
+                status = refresh_probe(storage_root, config["rpa_chatgpt_url"], consumer_path)
             checks.append({"name": "RPA", **status})
         else:
             checks.append({"name": "RPA", "status": "WAITING_MANUAL", "ok": False, "configured": True,

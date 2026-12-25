@@ -372,12 +372,33 @@ def _vision_result(entry: dict, directory: Path, identity: dict, references: lis
             state["retry_of"] = retry_of
         save_json(request_path, state)
         try:
-            window = cloud_request_window() if studio_configured and cloud_request_window is not None else nullcontext()
-            with window:
-                opener = (urllib.request.build_opener(_NoPromptRedirect()).open if studio_configured
-                          else urllib.request.urlopen)
-                with opener(request, timeout=None if studio_configured else timeout) as response:
-                    response_payload = _read_completion_payload(response)
+            is_nblol = _is_nblol_endpoint(endpoint)
+            max_tries = 3 if is_nblol else 1
+            response_payload = None
+            for try_idx in range(max_tries):
+                try:
+                    window = cloud_request_window() if studio_configured and cloud_request_window is not None else nullcontext()
+                    with window:
+                        opener = (urllib.request.build_opener(_NoPromptRedirect()).open if studio_configured
+                                  else urllib.request.urlopen)
+                        with opener(request, timeout=None if studio_configured else timeout) as response:
+                            candidate = _read_completion_payload(response)
+                    content_txt = (((candidate.get("choices") or [{}])[0].get("message") or {}).get("content") or "") if isinstance(candidate, dict) else ""
+                    if is_nblol and not str(content_txt).strip() and try_idx + 1 < max_tries:
+                        time.sleep(2.5 * (try_idx + 1))
+                        continue
+                    response_payload = candidate
+                    break
+                except urllib.error.HTTPError as exc:
+                    if is_nblol and exc.code in {429, 500, 502, 503, 504} and try_idx + 1 < max_tries:
+                        time.sleep(2.5 * (try_idx + 1))
+                        continue
+                    raise
+                except (OSError, ValueError, urllib.error.URLError):
+                    if is_nblol and try_idx + 1 < max_tries:
+                        time.sleep(2.5 * (try_idx + 1))
+                        continue
+                    raise
             if studio_configured:
                 response_payload = _prompt_response_without_key(response_payload, api_key)
             save_json(response_path, {"identity": identity, "response": response_payload})
