@@ -240,6 +240,8 @@ def claim_or_pick_pooled_face(
             bucket_candidates.append(pool_bucket_dir(cache_root, country, gender, sibling_age))
 
         rng = np.random.default_rng(abs(int(seed)) % (2**31 - 1))
+        best_relaxed: dict | None = None
+        relaxed_ceiling = max(float(dedup_similarity), 0.68)
         for bucket in bucket_candidates:
             if not bucket.is_dir():
                 continue
@@ -264,6 +266,8 @@ def claim_or_pick_pooled_face(
                 if emb.shape != (512,) or norm <= 1e-6:
                     continue
                 emb = (emb / norm).astype(np.float32)
+                if host_embedding is not None and float(np.dot(emb, host_embedding)) > max_host_similarity:
+                    continue
                 diverse, score = passes_similarity(
                     emb,
                     host_embedding=host_embedding,
@@ -271,8 +275,6 @@ def claim_or_pick_pooled_face(
                     max_host_similarity=max_host_similarity,
                     dedup_similarity=dedup_similarity,
                 )
-                if not diverse:
-                    continue
                 meta = {}
                 meta_file = edir / "meta.json"
                 if meta_file.is_file():
@@ -280,9 +282,7 @@ def claim_or_pick_pooled_face(
                         meta = json.loads(meta_file.read_text(encoding="utf-8"))
                     except (OSError, ValueError):
                         meta = {}
-                scope_dir.mkdir(parents=True, exist_ok=True)
-                np.save(str(scope_dir / f"{claim_tag}.npy"), emb)
-                return {
+                cand = {
                     "path": str(face_png),
                     "seed": int(meta.get("seed") or seed),
                     "prompt": str(meta.get("prompt") or "auto_face_pool"),
@@ -291,7 +291,17 @@ def claim_or_pick_pooled_face(
                     "pool_entry_id": edir.name,
                     "embedding": emb,
                     "max_similarity": round(float(score), 4),
-                }, full_exclude
+                }
+                if diverse:
+                    scope_dir.mkdir(parents=True, exist_ok=True)
+                    np.save(str(scope_dir / f"{claim_tag}.npy"), emb)
+                    return cand, full_exclude
+                if score <= relaxed_ceiling and (best_relaxed is None or score < best_relaxed["max_similarity"]):
+                    best_relaxed = cand
+        if best_relaxed is not None:
+            scope_dir.mkdir(parents=True, exist_ok=True)
+            np.save(str(scope_dir / f"{claim_tag}.npy"), best_relaxed["embedding"])
+            return best_relaxed, full_exclude
         return None, full_exclude
 
 
